@@ -2,7 +2,7 @@
 
 Administrator bootstrap **source for review**, not a deployed service. It establishes persistent Azure prerequisites so public GitHub runners can provision a dedicated development runner foundation. It never creates tenant applications, consents, directory roles, GitHub organizations, secrets, Terraform state contents or private runner registrations.
 
-This repository has no cloud credentials. CI only runs mocked unit tests. No cloud mutations have been performed while authoring it, and no public repository, release or tag has been published.
+This public repository is published under MIT and contains no cloud credentials. CI only runs mocked unit tests. No cloud mutations have been performed by this source while authoring it. Publication is not deployment acceptance; no SemVer release tag has been created.
 
 ## Read-only planning
 
@@ -89,6 +89,6 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q src tests
 ```
 
-Tests use in-memory transports and synthetic identifiers, including actual mocked create/re-plan and revocation/publication behavior. No tests invoke `az`, Terraform, GitHub or a live secret. Publish only after history/secrets/license review. Releases use a reviewed SemVer tag in this individual repository; no tag has been created and there is no implied remote version.
+Tests use in-memory transports and synthetic identifiers, including actual mocked create/re-plan and revocation/publication behavior. No tests invoke `az`, Terraform, GitHub or a live secret. Public source was published after history/secrets/license review. Any future release requires a reviewed SemVer tag in this individual repository; no release tag has been created and there is no implied remote version.
 
 See [receipt contract](docs/receipt-contract.md) and [API references](docs/references.md).
