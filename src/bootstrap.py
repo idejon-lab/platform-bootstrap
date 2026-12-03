@@ -101,6 +101,9 @@ def validate_manifest(config):
     for field in ("foundation_repository", "approval_repository", "runner_execution_repository"):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", gh.get(field, "")):
             raise Refused(f"Invalid {field}")
+    for field in ("owner_id", "foundation_repository_id"):
+        if not re.fullmatch(r"[1-9][0-9]*", str(gh.get(field, ""))):
+            raise Refused(f"Expected immutable GitHub ID for {field}")
     if gh.get("runner_execution_visibility") != "private":
         raise Refused("Private runner execution repository is required")
     st = config["state"]["bootstrap"]
@@ -273,7 +276,7 @@ def desired(config):
         identities[key] = {"id": identity, "client_id": {"$ref": identity + "#properties.clientId"},
                            "principal_id": {"$ref": identity + "#properties.principalId"}}
     subjects = {
-        "foundation_plan": f"repo:{gh['owner']}/{gh['foundation_repository']}:environment:foundation-plan",
+        "foundation_plan": f"repo:{gh['owner']}@{gh['owner_id']}/{gh['foundation_repository']}@{gh['foundation_repository_id']}:environment:foundation-plan",
         "foundation_apply": f"repo:{gh['owner']}/{gh['foundation_repository']}:environment:foundation-apply",
         "approval_writer": f"repo:{gh['owner']}/{gh['approval_repository']}:environment:foundation-approve",
         "private_executor": f"repo:{gh['owner']}/{gh['runner_execution_repository']}:ref:refs/heads/{gh['default_branch']}",

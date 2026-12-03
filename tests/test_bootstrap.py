@@ -24,6 +24,7 @@ def config():
         "subscription_id": "22222222-2222-4222-8222-222222222222",
         "administrator_object_ids": ["33333333-3333-4333-8333-333333333333"], "region": "northcentralus"},
         "github": {"owner": "idejon-lab", "default_branch": "main", "foundation_repository": "platform-configs",
+            "owner_id": "123", "foundation_repository_id": "456",
             "approval_repository": "platform-configs", "runner_execution_repository": "platform-execution", "runner_execution_visibility": "private"},
         "state": {"bootstrap": {"resource_group_name": "rg-idejon-lab-bootstrap", "storage_account_name": None,
             "container_name": "foundation-state", "shared_key_enabled": False, "anonymous_access_enabled": False},
