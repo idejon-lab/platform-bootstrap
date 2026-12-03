@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+# BLAST RADIUS: subscription
+# Scope: Explicit subscription, two named resource groups, owned storage/vault/UAMIs and scoped RBAC only. No tenant writes.
+# TICKET: A real administrator change reference is mandatory in each saved request and execution.
+"""Reviewable Azure administrator bootstrap. Default mode performs GETs only.
+
+Never invoked by an assistant for mutation. Copy reviewed source to the approved
+administrator scripts directory before using execute in an administrator terminal.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import fnmatch
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+ARM = "https://management.azure.com"
+SCHEMA_VERSION = 1
+ROLES = {
+    "reader": "acdd72a7-3385-48ef-bd42-f606fba81ae7",
+    "contributor": "b24988ac-6180-42a0-ab88-20f7382dd24c",
+    "blob_contributor": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+    "blob_reader": "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
+    "identity_operator": "f1a07417-d97a-45cb-824c-7a7467783830",
+    "secret_user": "4633458b-17de-408a-b874-0445c86b69e6",
+}
+VERSIONS = {"rg": "2022-09-01", "storage": "2023-05-01", "identity": "2023-01-31",
+            "vault": "2023-07-01", "rbac": "2022-04-01"}
+IDENTITIES = ("foundation_plan", "foundation_apply", "approval_writer", "private_executor", "enrollment")
+
+
+class Refused(RuntimeError):
+    """A safety precondition has not been met; no retry by changing identities."""
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def write_private(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # O_EXCL prevents following/replacing an existing receipt or symlink.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
+def required_guid(value, field):
+    try:
+        parsed = str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise Refused(f"{field} must be an explicit UUID") from None
+    if parsed == str(uuid.UUID(int=0)):
+        raise Refused(f"{field} cannot be an all-zero placeholder")
+    return parsed
+
+
+def valid_ticket(ticket):
+    if not isinstance(ticket, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/ -]{2,119}", ticket):
+        raise Refused("A real ticket/change reference of 3-120 characters is required")
+    if any(token in ticket.upper() for token in ("YOUR-", "TBD", "TODO", "CHANGEME", "EXAMPLE")):
+        raise Refused("Placeholder change references are not executable tickets")
+    return ticket.strip()
+
+
+def validate_manifest(config):
+    if config.get("schema_version") != 1 or config.get("project") != "idejon-lab":
+        raise Refused("Expected the reviewed idejon-lab schema v1 manifest")
+    az = config["azure"]
+    required_guid(az.get("workforce_tenant_id"), "workforce_tenant_id")
+    required_guid(az.get("subscription_id"), "subscription_id")
+    for oid in az.get("administrator_object_ids", []):
+        required_guid(oid, "administrator_object_ids")
+    if not az.get("administrator_object_ids"):
+        raise Refused("Explicit administrator object IDs are required for ownership and proof writing")
+    if az.get("region") != "northcentralus":
+        raise Refused("Changing the selected region requires a reviewed code/config change")
+    gh = config["github"]
+    if gh.get("owner") != "idejon-lab" or gh.get("default_branch") != "main":
+        raise Refused("Unexpected GitHub organization/default branch")
+    for field in ("foundation_repository", "approval_repository", "runner_execution_repository"):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", gh.get(field, "")):
+            raise Refused(f"Invalid {field}")
+    if gh.get("runner_execution_visibility") != "private":
+        raise Refused("Private runner execution repository is required")
+    st = config["state"]["bootstrap"]
+    if st.get("shared_key_enabled") is not False or st.get("anonymous_access_enabled") is not False:
+        raise Refused("Shared key and anonymous access must be disabled")
+    cidrs = config.get("recovery", {}).get("operator_public_cidrs", [])
+    if not cidrs:
+        raise Refused("Explicit operator public IPv4 CIDRs required for restricted WireGuard recovery access")
+    for cidr in cidrs:
+        net = ipaddress.ip_network(cidr, strict=True)
+        if net.version != 4 or net.prefixlen < 24 or not net.is_global:
+            raise Refused("WireGuard recovery operator allowlist must use global IPv4 CIDRs /24 or narrower")
+    name = st.get("resource_group_name", "")
+    if name != "rg-idejon-lab-bootstrap":
+        raise Refused("Unexpected bootstrap resource group; review naming change in source")
+    return config
+
+
+class Azure:
+    """CLI transport never requests, prints or stores bearer tokens."""
+    def __init__(self, write=False):
+        self.write = write
+
+    def command(self, args):
+        result = subprocess.run(["az", *args, "--only-show-errors", "--output", "json"],
+                                capture_output=True, text=True, check=False, timeout=60)
+        if result.returncode:
+            # Azure diagnostics may contain response payloads. Do not copy them into receipts/logs.
+            missing = any(code in result.stderr for code in ("ResourceNotFound", "ResourceGroupNotFound", "NotFound"))
+            if args[:1] == ["rest"] and "GET" in args and missing:
+                return None
+            transient = any(code in result.stderr for code in ("TooManyRequests", "ServerBusy", "InternalServerError", "ServiceUnavailable"))
+            raise Refused("Azure request failed (transient)" if transient else "Azure request failed; inspect privately in the administrator terminal")
+        return json.loads(result.stdout) if result.stdout.strip() else {}
+
+    def account(self):
+        return self.command(["account", "show"])
+
+    def request(self, method, resource_id, api_version=None, body=None, headers=None):
+        if method != "GET" and not self.write:
+            raise Refused("Read-only transport rejected a mutation")
+        if resource_id.startswith("https://graph.microsoft.com/v1.0/"):
+            if method != "GET":
+                raise Refused("Graph writes are forbidden")
+            url = resource_id
+        else:
+            if not resource_id.startswith("/subscriptions/"):
+                raise Refused("Only subscription-scoped ARM requests are allowed")
+            url = ARM + resource_id + "?api-version=" + api_version
+        args = ["rest", "--method", method, "--url", url]
+        if body is not None:
+            args += ["--body", canonical(body)]
+        for name, value in (headers or {}).items():
+            args += ["--headers", name + "=" + value]
+        # Mutations are NOT automatically retried; exact post-write GET reconciliation
+        # is required before another reviewed run. GET retries are bounded.
+        for attempt in range(3):
+            try:
+                return self.command(args)
+            except Refused as exc:
+                if method != "GET" or "(transient)" not in str(exc) or attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+
+    def paged(self, url):
+        values = []
+        for _ in range(100):
+            if url.startswith(ARM):
+                relative = url[len(ARM):]
+                resource, query = relative.split("?", 1)
+                # Preserve documented API-version and filter from nextLink; no tokens.
+                if not resource.startswith("/subscriptions/"):
+                    raise Refused("Unexpected ARM pagination scope")
+                page = self.command(["rest", "--method", "GET", "--url", url])
+            elif url.startswith("https://graph.microsoft.com/v1.0/"):
+                page = self.request("GET", url)
+            else:
+                raise Refused("Unexpected pagination host")
+            if not page or "value" not in page:
+                raise Refused("Incomplete paginated authority response")
+            values.extend(page["value"])
+            url = page.get("nextLink") or page.get("@odata.nextLink")
+            if not url:
+                return values
+        raise Refused("Authority pagination exceeded bounded limit")
+
+
+def account_matches(transport, config, administrator=False):
+    account = transport.account()
+    az = config["azure"]
+    if account.get("id", "").lower() != az["subscription_id"].lower() or account.get("tenantId", "").lower() != az["workforce_tenant_id"].lower():
+        raise Refused("Signed-in Azure account does not match explicit tenant/subscription; account selection is never changed")
+    if administrator:
+        if account.get("user", {}).get("type") != "user":
+            raise Refused("Separate interactive administrator user session is required")
+        me = transport.request("GET", "https://graph.microsoft.com/v1.0/me?$select=id")
+        if not me or me.get("id", "").lower() not in [x.lower() for x in az["administrator_object_ids"]]:
+            raise Refused("Signed-in administrator is not an explicitly declared owner")
+
+
+def desired(config):
+    """Return the exact resources and symbolic dependencies reviewed by administrator."""
+    validate_manifest(config)
+    project, az, gh = config["project"], config["azure"], config["github"]
+    sub = "/subscriptions/" + az["subscription_id"]
+    region = az["region"]
+    suffix = digest({"project": project, "subscription": az["subscription_id"]})[:8]
+    bootstrap_rg = config["state"]["bootstrap"]["resource_group_name"]
+    management_rg = "rg-idejon-lab-management"
+    rg = sub + "/resourceGroups/" + bootstrap_rg
+    mgmt = sub + "/resourceGroups/" + management_rg
+    tags = {"project": project, "managed_by": "platform-bootstrap", "ownership": suffix}
+    storage_name = config["state"]["bootstrap"].get("storage_account_name") or "stidejonlab" + suffix
+    if not re.fullmatch(r"[a-z0-9]{3,24}", storage_name):
+        raise Refused("Invalid explicit storage account name")
+    storage = rg + "/providers/Microsoft.Storage/storageAccounts/" + storage_name
+    vault_name = "kv-idejon-lab-" + suffix[:6]
+    vault = rg + "/providers/Microsoft.KeyVault/vaults/" + vault_name
+    secret_name = "arc-github-app"
+    containers = {
+        "state": config["state"]["bootstrap"]["container_name"],
+        "plans": config["state"]["plans"]["container_name"],
+        "approvals": config["state"]["approval_receipts"]["container_name"],
+        "consumption": "deployment-consumption", "bootstrap_artifacts": "runner-bootstrap", "proof": "bootstrap-proofs",
+    }
+    if len(set(containers.values())) != len(containers):
+        raise Refused("State, plans, approvals, consumption, artifacts and proof containers must be distinct")
+    for name in containers.values():
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])", name) or "--" in name:
+            raise Refused("Invalid container name")
+    resources = []
+
+    def add(resource_id, family, body, owned=False, method="PUT", irreversible=False):
+        item = {"method": method, "id": resource_id, "api_version": VERSIONS[family], "body": body,
+                "owned": owned, "irreversible": irreversible}
+        resources.append(item)
+        return resource_id
+
+    for group in (rg, mgmt):
+        add(group, "rg", {"location": region, "tags": tags}, True)
+    add(storage, "storage", {"location": region, "tags": tags, "kind": "StorageV2", "sku": {"name": "Standard_LRS"},
+        "properties": {"supportsHttpsTrafficOnly": True, "minimumTlsVersion": "TLS1_2", "allowSharedKeyAccess": False,
+                       "allowBlobPublicAccess": False, "defaultToOAuthAuthentication": True, "publicNetworkAccess": "Enabled",
+                       "networkAcls": {"bypass": "None", "defaultAction": "Allow"}}}, True)
+    add(storage + "/blobServices/default", "storage", {"properties": {"isVersioningEnabled": True,
+        "deleteRetentionPolicy": {"enabled": True, "days": 7}, "containerDeleteRetentionPolicy": {"enabled": True, "days": 7}}})
+    for key, name in containers.items():
+        container = storage + "/blobServices/default/containers/" + name
+        add(container, "storage", {"properties": {"publicAccess": "None"}})
+        if key in ("consumption", "proof"):
+            policy = container + "/immutabilityPolicies/default"
+            add(policy, "storage", {"properties": {"immutabilityPeriodSinceCreationInDays": 1,
+                "allowProtectedAppendWrites": False, "allowProtectedAppendWritesAll": False}})
+            add(policy + "/lock", "storage", {}, method="POST", irreversible=True)
+    add(storage + "/managementPolicies/default", "storage", {"properties": {"policy": {"rules": [{
+        "enabled": True, "name": "expire-private-plans", "type": "Lifecycle", "definition": {
+            "filters": {"blobTypes": ["blockBlob"], "prefixMatch": [containers["plans"] + "/"]},
+            "actions": {"baseBlob": {"delete": {"daysAfterModificationGreaterThan": 1}},
+                        "version": {"delete": {"daysAfterCreationGreaterThan": 1}},
+                        "snapshot": {"delete": {"daysAfterCreationGreaterThan": 1}}}}}]}}})
+    add(vault, "vault", {"location": region, "tags": tags, "properties": {
+        "tenantId": az["workforce_tenant_id"], "sku": {"family": "A", "name": "standard"},
+        "enableRbacAuthorization": True, "enableSoftDelete": True, "softDeleteRetentionInDays": 7,
+        "enablePurgeProtection": True, "publicNetworkAccess": "Disabled",
+        "networkAcls": {"bypass": "None", "defaultAction": "Deny", "ipRules": [], "virtualNetworkRules": []}}}, True)
+    identities = {}
+    for key in IDENTITIES:
+        identity = rg + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-idejon-lab-" + key.replace("_", "-")
+        add(identity, "identity", {"location": region, "tags": tags}, True)
+        identities[key] = {"id": identity, "client_id": {"$ref": identity + "#properties.clientId"},
+                           "principal_id": {"$ref": identity + "#properties.principalId"}}
+    subjects = {
+        "foundation_plan": f"repo:{gh['owner']}/{gh['foundation_repository']}:environment:foundation-plan",
+        "foundation_apply": f"repo:{gh['owner']}/{gh['foundation_repository']}:environment:foundation-apply",
+        "approval_writer": f"repo:{gh['owner']}/{gh['approval_repository']}:environment:foundation-approve",
+        "private_executor": f"repo:{gh['owner']}/{gh['runner_execution_repository']}:ref:refs/heads/{gh['default_branch']}",
+    }
+    for key, subject in subjects.items():
+        add(identities[key]["id"] + "/federatedIdentityCredentials/github", "identity", {"properties": {
+            "issuer": "https://token.actions.githubusercontent.com", "subject": subject, "audiences": ["api://AzureADTokenExchange"]}})
+
+    def role(key, scope, role_name, principal=None, include=True):
+        name = str(uuid.uuid5(uuid.NAMESPACE_URL, project + ":" + key + ":" + scope + ":" + role_name))
+        resource_id = scope + "/providers/Microsoft.Authorization/roleAssignments/" + name
+        if not include:
+            return resource_id
+        return add(resource_id, "rbac", {"properties": {
+            "roleDefinitionId": sub + "/providers/Microsoft.Authorization/roleDefinitions/" + ROLES[role_name],
+            "principalId": principal or identities[key]["principal_id"],
+            "principalType": "User" if principal else "ServicePrincipal"}})
+
+    def container_scope(key):
+        return storage + "/blobServices/default/containers/" + containers[key]
+
+    role("foundation_plan", mgmt, "reader")
+    role("foundation_apply", mgmt, "contributor")
+    role("foundation_apply", identities["enrollment"]["id"], "identity_operator")
+    # Backend lease operations require write on the state container even for plan.
+    for key in ("foundation_plan", "foundation_apply"):
+        role(key, container_scope("state"), "blob_contributor")
+        role(key, container_scope("plans"), "blob_contributor")
+        role(key, storage, "reader")
+    role("approval_writer", container_scope("plans"), "blob_reader")
+    role("approval_writer", container_scope("approvals"), "blob_contributor")
+    role("approval_writer", storage, "reader")
+    role("foundation_apply", container_scope("approvals"), "blob_reader")
+    role("foundation_apply", container_scope("consumption"), "blob_contributor")
+    role("private_executor", storage, "reader")
+    for key in ("plans", "approvals", "proof"):
+        role("private_executor", container_scope(key), "blob_reader")
+    role("private_executor", container_scope("consumption"), "blob_contributor")
+    role("enrollment", container_scope("bootstrap_artifacts"), "blob_reader")
+    # Only calculate the stable assignment name now. Secret read is deliberately
+    # absent until the separately reviewed post-seed grant phase.
+    enrollment_secret_assignment = role("enrollment", vault + "/secrets/" + secret_name, "secret_user", include=False)
+    for administrator in az["administrator_object_ids"]:
+        for key in ("proof", "bootstrap_artifacts"):
+            role("administrator-" + administrator, container_scope(key), "blob_contributor", administrator)
+    receipt = {"schema_version": 1, "project": project, "tenant_id": az["workforce_tenant_id"],
+        "subscription_id": az["subscription_id"], "region": region,
+        "resource_groups": {"bootstrap": {"name": bootstrap_rg, "id": rg}, "management": {"name": management_rg, "id": mgmt}},
+        "backend": {"resource_group_name": bootstrap_rg, "storage_account_name": storage_name,
+            "container_name": containers["state"], "key": "foundation/management.tfstate", "use_oidc": True, "use_azuread_auth": True},
+        "artifact_storage": {"resource_group_name": bootstrap_rg, "account_name": storage_name,
+            **{key + "_container": value for key, value in containers.items() if key != "state"}},
+        "identities": identities, "vault": {"id": vault, "name": vault_name, "uri": f"https://{vault_name}.vault.azure.net/",
+            "arc_secret_name": secret_name, "enrollment_secret_assignment_id": enrollment_secret_assignment},
+        "github": {**{x: gh[x] for x in ("owner", "foundation_repository", "approval_repository", "runner_execution_repository", "default_branch")},
+            "plan_environment": "foundation-plan", "apply_environment": "foundation-apply", "approval_environment": "foundation-approve"},
+        "replay_protection_verified": False, "runner_activation_authorized": False}
+    return resources, receipt
+
+
+def comparison_key(value):
+    """Compare JSON arrays exactly, except equivalent integer/float numbers.
+
+    ARM returns lifecycle day counts as floats. Keep booleans distinct from
+    numbers, preserve duplicate elements and reject extra fields inside arrays.
+    This normalization is only for comparison, never request hashes/signatures.
+    """
+    def normalize(item):
+        if isinstance(item, float) and item.is_integer():
+            return int(item)
+        if isinstance(item, dict):
+            return {key: normalize(val) for key, val in item.items()}
+        if isinstance(item, list):
+            return [normalize(val) for val in item]
+        return item
+    return canonical(normalize(value))
+
+
+def subset(want, actual):
+    if isinstance(want, dict):
+        return isinstance(actual, dict) and all(key in actual and subset(value, actual[key]) for key, value in want.items())
+    if isinstance(want, list):
+        return isinstance(actual, list) and sorted(comparison_key(x) for x in want) == sorted(comparison_key(x) for x in actual)
+    return want == actual
+
+
+def resolve(value, transport):
+    if isinstance(value, dict) and set(value) == {"$ref"}:
+        resource, path = value["$ref"].split("#", 1)
+        actual = transport.request("GET", resource, VERSIONS["identity"])
+        for part in path.split("."):
+            if not isinstance(actual, dict) or part not in actual:
+                raise Refused("Managed identity is not fully provisioned; re-run read-only planning")
+            actual = actual[part]
+        return required_guid(actual, "resolved identity ID")
+    if isinstance(value, dict):
+        return {k: resolve(v, transport) for k, v in value.items()}
+    if isinstance(value, list):
+        return [resolve(v, transport) for v in value]
+    return value
+
+
+def observed_shape(resource, actual):
+    if actual is None:
+        return None
+    if resource["owned"]:
+        expected_tags = resource["body"]["tags"]
+        if not subset(expected_tags, actual.get("tags", {})):
+            raise Refused("Existing resource has no matching explicit ownership marker; automatic adoption forbidden")
+    # Only stable intended fields form the optimistic-concurrency snapshot.
+    def project(want, got):
+        if isinstance(want, dict):
+            if "$ref" in want:
+                return got
+            return {k: project(v, got.get(k)) for k, v in want.items()} if isinstance(got, dict) else got
+        return got
+    return project(resource["body"], actual)
+
+
+def make_request(config, transport, ticket):
+    ticket = valid_ticket(ticket)
+    account_matches(transport, config)
+    resources, receipt = desired(config)
+    operations = []
+    for resource in resources:
+        if resource["method"] == "POST":
+            actual = transport.request("GET", resource["id"].removesuffix("/lock"), resource["api_version"])
+            state = (actual or {}).get("properties", {}).get("state")
+            operations.append({**resource, "action": "skip" if state == "Locked" else "lock", "observed_state": state})
+            continue
+        actual = transport.request("GET", resource["id"], resource["api_version"])
+        observed = observed_shape(resource, actual)
+        # Existing objects must match the reviewed specification. No implicit
+        # adoption or destructive drift repair, including widening existing ACLs.
+        if actual is not None:
+            want = resolve(resource["body"], transport)
+            if not subset(want, actual):
+                raise Refused("Owned resource drift requires an explicit separate reviewed change: " + resource["id"])
+        operations.append({**resource, "action": "create" if actual is None else "skip", "observed_sha256": digest(observed)})
+    return {"schema_version": 1, "kind": "bootstrap", "ticket": ticket.strip(), "created_at": utcnow(),
+        "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat(),
+        "manifest_sha256": digest(config), "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "tenant_id": config["azure"]["workforce_tenant_id"], "subscription_id": config["azure"]["subscription_id"],
+        "operations": operations, "receipt_template": receipt}
+
+
+def verify_request(request, config, confirmation, ticket):
+    valid_ticket(ticket)
+    if request.get("schema_version") != 1 or request.get("kind") != "bootstrap":
+        raise Refused("Unsupported request")
+    if digest(request) != confirmation or request.get("ticket") != ticket:
+        raise Refused("Exact reviewed request SHA256 and same ticket required")
+    if request.get("manifest_sha256") != digest(config) or request.get("source_sha256") != hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
+        raise Refused("Manifest or source changed since review")
+    try:
+        expires = dt.datetime.fromisoformat(request["expires_at"])
+        if expires.tzinfo is None or expires <= dt.datetime.now(dt.timezone.utc):
+            raise ValueError()
+    except (KeyError, ValueError, TypeError):
+        raise Refused("Reviewed request expired or has invalid expiry") from None
+    resources, receipt = desired(config)
+    if request.get("receipt_template") != receipt or len(request.get("operations", [])) != len(resources):
+        raise Refused("Request deviates from allowed bootstrap specification")
+    for operation, resource in zip(request["operations"], resources):
+        if any(operation.get(k) != v for k, v in resource.items()):
+            raise Refused("Arbitrary operation rejected")
+        allowed = ("skip", "lock") if resource["method"] == "POST" else ("skip", "create")
+        if operation.get("action") not in allowed:
+            raise Refused("Invalid action")
+
+
+def wait_ready(transport, resource, desired_body, attempts=12):
+    for attempt in range(attempts):
+        actual = transport.request("GET", resource["id"], resource["api_version"])
+        state = (actual or {}).get("properties", {}).get("provisioningState", "Succeeded")
+        if state in ("Failed", "Canceled"):
+            raise Refused("Azure provisioning failed; stop and inspect privately")
+        if state == "Succeeded" and subset(desired_body, actual):
+            return actual
+        if attempt + 1 < attempts:
+            time.sleep(2)
+    raise Refused("Bounded verification did not converge; no automatic mutation retry")
+
+
+def execute_request(request, config, transport, confirmation, ticket, allow_immutable_lock=False):
+    verify_request(request, config, confirmation, ticket)
+    account_matches(transport, config, administrator=True)
+    if not allow_immutable_lock and any(op["action"] == "lock" for op in request["operations"]):
+        raise Refused("Locked retention is irreversible for existing blobs; explicit --allow-immutable-lock required")
+    # Validate EVERY snapshot before the first write so drift doesn't produce a
+    # partially applied new request. Creation is additionally conditional.
+    for op in request["operations"]:
+        if op["method"] == "POST":
+            actual = transport.request("GET", op["id"].removesuffix("/lock"), op["api_version"])
+            if (actual or {}).get("properties", {}).get("state") != op["observed_state"]:
+                raise Refused("Immutability policy changed since review; re-plan")
+        else:
+            actual = transport.request("GET", op["id"], op["api_version"])
+            if digest(observed_shape(op, actual)) != op["observed_sha256"]:
+                raise Refused("Resource changed since review; re-plan before any write")
+    for op in request["operations"]:
+        if op["action"] == "skip":
+            continue
+        if op["action"] == "lock":
+            policy = transport.request("GET", op["id"].removesuffix("/lock"), op["api_version"])
+            etag = (policy or {}).get("etag")
+            if not etag:
+                raise Refused("Missing immutable policy ETag")
+            transport.request("POST", op["id"], op["api_version"], {}, {"If-Match": etag})
+            continue
+        body = resolve(op["body"], transport)
+        transport.request("PUT", op["id"], op["api_version"], body, {"If-None-Match": "*"})
+        wait_ready(transport, op, body)
+    receipt = resolve(request["receipt_template"], transport)
+    receipt.update({"generated_at": utcnow(), "request_sha256": digest(request)})
+    for name in (receipt["artifact_storage"]["consumption_container"], receipt["artifact_storage"]["proof_container"]):
+        policy_id = next(op["id"].removesuffix("/lock") for op in request["operations"] if op["id"].endswith("/containers/" + name + "/immutabilityPolicies/default/lock"))
+        policy = transport.request("GET", policy_id, VERSIONS["storage"])
+        if (policy or {}).get("properties", {}).get("state") != "Locked" or policy["properties"].get("immutabilityPeriodSinceCreationInDays", 0) < 1:
+            raise Refused("Immutable ledger verification failed; do not enable execution")
+    receipt["replay_protection_verified"] = True
+    return receipt
+
+
+def sensitive_permissions(role):
+    permissions = (role or {}).get("properties", {}).get("permissions")
+    if not isinstance(permissions, list) or not permissions:
+        raise Refused("Missing role definition permissions")
+    dangerous = {
+        "actions": ["Microsoft.Authorization/roleAssignments/write", "Microsoft.Authorization/roleDefinitions/write",
+                    "Microsoft.KeyVault/vaults/write", "Microsoft.KeyVault/vaults/accessPolicies/write"],
+        "dataActions": ["Microsoft.KeyVault/vaults/secrets/getSecret/action", "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
+                        "Microsoft.KeyVault/vaults/secrets/setSecret/action", "Microsoft.KeyVault/vaults/secrets/delete"],
+    }
+    for permission in permissions:
+        # A custom/new Key Vault data action is not provably harmless merely
+        # because it isn't one of the known get/set verbs below. Fail closed.
+        if any(pattern.lower().startswith("microsoft.keyvault/") for pattern in permission.get("dataActions", [])):
+            return True
+        for kind, targets in dangerous.items():
+            exceptions = permission.get("not" + kind[0].upper() + kind[1:], [])
+            for target in targets:
+                granted = any(fnmatch.fnmatchcase(target.lower(), pattern.lower()) for pattern in permission.get(kind, []))
+                excluded = any(fnmatch.fnmatchcase(target.lower(), pattern.lower()) for pattern in exceptions)
+                if granted and not excluded:
+                    return True
+    return False
+
+
+def verify_revocation(transport, receipt, source_request_sha256):
+    """Read-only conservative report. A local report alone NEVER authorizes jobs."""
+    identity = receipt["identities"]["enrollment"]
+    principal = identity["principal_id"]
+    vault = transport.request("GET", receipt["vault"]["id"], VERSIONS["vault"])
+    if not vault or vault.get("properties", {}).get("enableRbacAuthorization") is not True:
+        raise Refused("Revocation cannot be proven for an access-policy vault")
+    actual_identity = transport.request("GET", identity["id"], VERSIONS["identity"])
+    if not actual_identity or actual_identity.get("properties", {}).get("principalId") != principal:
+        raise Refused("Enrollment identity principal changed")
+    # Group grants count. A Graph denial or incomplete response must fail closed.
+    groups = transport.paged(f"https://graph.microsoft.com/v1.0/servicePrincipals/{principal}/transitiveMemberOf/microsoft.graph.group?$select=id")
+    principals = {principal.lower(), *(required_guid(g.get("id"), "transitive group").lower() for g in groups)}
+    scope = receipt["vault"]["id"] + "/secrets/" + receipt["vault"]["arc_secret_name"]
+    removed = transport.request("GET", receipt["vault"]["enrollment_secret_assignment_id"], VERSIONS["rbac"])
+    if removed is not None:
+        raise Refused("The exact bootstrap secret-read assignment still exists")
+    assignments = transport.paged(ARM + scope + "/providers/Microsoft.Authorization/roleAssignments?api-version=" + VERSIONS["rbac"] + "&$filter=atScope()")
+    forbidden = []
+    for assignment in assignments:
+        properties = assignment.get("properties", {})
+        if properties.get("principalId", "").lower() not in principals:
+            continue
+        role_id = properties.get("roleDefinitionId")
+        if not role_id or not role_id.startswith("/subscriptions/"):
+            # Management-group role IDs need broader read handling; fail closed.
+            raise Refused("Cannot prove inherited role authority with this subscription-only verifier")
+        role = transport.request("GET", role_id, VERSIONS["rbac"])
+        if assignment.get("id", "").lower() == receipt["vault"]["enrollment_secret_assignment_id"].lower() or sensitive_permissions(role):
+            forbidden.append(assignment["id"])
+    if forbidden:
+        raise Refused("Enrollment principal or inherited/group authority still permits secret access or escalation")
+    return {"schema_version": 1, "kind": "bootstrap-revocation-report", "tenant_id": receipt["tenant_id"],
+        "subscription_id": receipt["subscription_id"], "enrollment_identity_id": identity["id"],
+        "enrollment_client_id": identity["client_id"], "enrollment_principal_id": principal,
+        "secret_scope": scope, "removed_assignment_id": receipt["vault"]["enrollment_secret_assignment_id"],
+        "checked_at": utcnow(), "source_request_sha256": source_request_sha256,
+        "principal_ids_checked": sorted(principals), "remaining_secret_read_assignment_ids": [],
+        "verified": True, "runner_activation_authorized": False,
+        "authority": "local-read-only-report; requires administrator-protected immutable publication plus fresh verifier checks"}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--ticket", required=True)
+    parser.add_argument("--request", type=Path, help="Save exact read-only request (0600, no overwrite)")
+    parser.add_argument("--execute", type=Path, help="Administrator terminal ONLY: execute reviewed request")
+    parser.add_argument("--administrator-session", action="store_true")
+    parser.add_argument("--confirm-request-sha256")
+    parser.add_argument("--allow-immutable-lock", action="store_true")
+    parser.add_argument("--receipt", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        config = validate_manifest(json.loads(args.manifest.read_text()))
+        if args.execute:
+            if not args.administrator_session or not args.confirm_request_sha256 or not args.receipt:
+                raise Refused("Execute requires administrator-session, exact request SHA256 and private receipt output")
+            staging = Path.home() / "source" / "scripts"
+            if not Path(__file__).resolve().is_relative_to(staging.resolve()):
+                raise Refused("Mutation source must first be reviewed and staged under ~/source/scripts in a separate administrator terminal")
+            request = json.loads(args.execute.read_text())
+            receipt = execute_request(request, config, Azure(write=True), args.confirm_request_sha256, args.ticket, args.allow_immutable_lock)
+            write_private(args.receipt, receipt)
+            print("Administrator bootstrap verified; private receipt saved. Runner activation remains unauthorized.")
+        else:
+            request = make_request(config, Azure(), args.ticket)
+            if args.request:
+                write_private(args.request, request)
+            summary = {"mode": "read-only", "request_sha256": digest(request), "operation_counts": {
+                action: sum(op["action"] == action for op in request["operations"]) for action in ("create", "skip", "lock")},
+                "request_saved": bool(args.request), "runner_activation_authorized": False}
+            print(json.dumps(summary, indent=2))
+        return 0
+    except (Refused, OSError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
+        print("REFUSED: " + str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

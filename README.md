@@ -1,0 +1,94 @@
+# platform-bootstrap
+
+Administrator bootstrap **source for review**, not a deployed service. It establishes persistent Azure prerequisites so public GitHub runners can provision a dedicated development runner foundation. It never creates tenant applications, consents, directory roles, GitHub organizations, secrets, Terraform state contents or private runner registrations.
+
+This repository has no cloud credentials. CI only runs mocked unit tests. No cloud mutations have been performed while authoring it, and no public repository, release or tag has been published.
+
+## Read-only planning
+
+Requires Python 3.11+ and Azure CLI in the operator's already authenticated session. It never signs in or selects a subscription. Use the project manifest, with real values only in the ignored local file. Supply a real change/ticket reference, administrator object IDs and narrow public IPv4 source CIDRs for WireGuard recovery; the example intentionally cannot deploy. Recovery source CIDRs never become vault public access rules.
+
+```sh
+python3 src/bootstrap.py /Users/jon/alz/bootstrap/config/lab.local.json \
+  --ticket YOUR-CHANGE-REFERENCE --request requests/bootstrap.local.json
+```
+
+Default mode performs `az account show` and ARM **GETs only**. It prints counts and the exact request SHA256; the private 0600 request contains every proposed resource, role scope, OIDC subject, irreversible operation and pre-write snapshot. It refuses unknown ownership, mismatched accounts, broad vault IP ranges and drift in an existing owned resource. It does not silently adopt or repair infrastructure. Save requests and receipts outside tracked source (the default `requests/` and `receipts/` directories are ignored).
+
+Resource creation is deterministic and safe to re-plan after a partial failure: matching owned resources become skips. On failure, stop and inspect privately, then generate/review a new request. Mutations are never automatically retried. GET retries are bounded; CLI calls have 60-second timeouts. Existing configuration drift requires a separate reviewed change.
+
+## Administrator boundary
+
+The executable administrator copy must be reviewed and staged under `~/source/scripts` in a separate administrator terminal before execution is permitted. This is an execution-policy boundary; the canonical project source remains here. The assistant does **not** stage or execute it. A reviewed request expires after one hour and is bound to source bytes, manifest, ticket and an exact SHA256. Administrator execution requires the configured interactive user's Graph object ID, explicit `--administrator-session`, `--execute`, `--confirm-request-sha256`, `--receipt` and, for the initial irreversible immutable policies, `--allow-immutable-lock`.
+
+Changing any source byte, input, target, role, ticket or proposed operation invalidates the review. All initial snapshots are rechecked before the first mutation. ARM conditional creates and bounded post-write verification are additional protections, whose provider behavior still needs disposable-environment acceptance. There is no broad update, delete, resource adoption or tenant-write mode. The execution fence is operational protection, not a security sandbox against a user who edits the source.
+
+## Persistent resources and identity split
+
+| Resource/identity | Scope and reason |
+|---|---|
+| `rg-idejon-lab-bootstrap` | Owned persistent bootstrap resources; never granted to Terraform Contributor |
+| `rg-idejon-lab-management` | Precreated Terraform foundation boundary |
+| Bootstrap StorageV2 account | Standard LRS, HTTPS/TLS 1.2, public authenticated endpoint, no shared keys or public blobs |
+| Foundation state container | Blob Contributor for foundation plan/apply because backend locks require write; separate from every artifact container |
+| Plans container | Private authenticated content, 1-day lifecycle rule; versions/soft deletion can retain deleted contents for 7 days |
+| Approvals container | Approval writer Blob Contributor; private executor Blob Reader; no executor write |
+| Consumption container | Foundation apply and private executor Blob Contributor, locked 1-day immutable retention plus conditional first-create claim |
+| Runner artifacts container | Enrollment identity Blob Reader only; artifacts must be nonsecret and content-verified |
+| Proof container | Declared administrators write; executor read; locked 1-day immutable retention |
+| `foundation_plan` UAMI | Reader on management RG, backend/plan data access, Reader on bootstrap storage metadata |
+| `foundation_apply` UAMI | Contributor on management RG only, backend/plan access, read approvals/write claims, Managed Identity Operator on enrollment UAMI only |
+| `approval_writer` UAMI | Read plans/storage policy metadata, write approval receipts; no infrastructure Contributor |
+| `private_executor` UAMI | Read plan/approval/proof content and storage policy metadata; write consumption claims; **no environment deployment rights yet** |
+| Enrollment UAMI | Initially nonsecret artifact Reader only; separately reviewed post-seed fixed ARC secret grant, then mandatory removal before runners |
+| ARC vault | RBAC model, purge protection, soft delete, public network disabled from creation, default deny/no bypass, empty IP rules |
+
+Named objects carry an ownership hash derived from project and subscription. Storage/vault names are deterministic unless a storage name is explicitly supplied. Child resources are accepted only after their owned parents and their exact expected configuration match. Vault public network access is disabled from creation: there is no public seeding window. Its private endpoint is a separate foundation dependency, and the operator must approve that connection as an administrator; management-RG Contributor does not imply approval authority at the vault.
+
+Public GitHub OIDC subjects use fixed environments `foundation-plan`, `foundation-apply`, `foundation-approve`. Private executor subject is the fixed `platform-execution` repository `main` ref; it has no production apply rights. Each federation audience is exactly `api://AzureADTokenExchange`, issuer exactly `https://token.actions.githubusercontent.com`, with no subject wildcards. Workflows must independently verify reviewer and branch policies. Public fork PR jobs never request these identities.
+
+## ARC secret handoff and revocation
+
+The dedicated organization-owned GitHub App is installed **only** on private `idejon-lab/platform-execution`; ARC uses that repository's `githubConfigUrl`. The app needs repository Administration: write and Metadata: read for repository-scoped ARC. Organization ownership does not imply organization-wide runner access. The app key never appears in this repository, Terraform variables/state or bootstrap outputs.
+
+Initial bootstrap grants **no secret-read access**. First deploy the foundation with K3s only and `runner_bootstrap = null`. The operator establishes WireGuard recovery, manually approves the vault private endpoint connection and verifies private DNS/routing. Through that private path, an administrator seeds fixed vault secret `arc-github-app` with JSON keys `github_app_id`, `github_app_installation_id`, `github_app_private_key`. This source does not create the key, seed the secret or grant the administrator permission to read it.
+
+Then `src/grant.py` creates a separately reviewed request only after explicit administrator seed-complete confirmation and the exact 32-hex version. Both planning and execution require the live vault's `publicNetworkAccess` to be `Disabled`. It never calls a secret-value API or widens the grant to the vault. Its short-lived request binds that version, target, UAMI, narrow role assignment, source and bootstrap receipt; the grant receipt carries the approved version for enrollment configuration. A second reviewed Terraform update enables the enrollment extension at zero runners. Secret-scoped RBAC applies to all versions of that named secret, so the enrollment service must independently fetch only the pinned version.
+
+```sh
+python3 src/grant.py /Users/jon/alz/bootstrap/config/lab.local.json \
+  receipts/bootstrap.local.json --ticket YOUR-POST-SEED-REFERENCE \
+  --secret-version EXACT-32-HEX-VERSION --administrator-confirms-secret-seeded \
+  --request requests/grant-enrollment.local.json
+```
+
+Enrollment begins with zero schedulable runners. After private enrollment delivers the Kubernetes secret, `src/revoke.py` creates a separate GET-only request for deletion of **one named secret-read assignment**. Exact reviewed execution then deletes that assignment and generates a local report. Authority checks require an RBAC vault, the expected UAMI principal, direct assignment absence, transitive group membership, inherited assignments and inspected role-definition permissions. Graph/ARM denial, missing permissions, management-group role-definition paths or incomplete authority information fail closed. Additional secret-read, vault-update or RBAC escalation rights fail verification. A denied vault request alone proves nothing.
+
+A second separately reviewed publication request rechecks authority and writes the exact nonsecret report to a content-addressed blob in the immutable proof container with `If-None-Match: *`. The resulting location record remains **non-authorizing**. The independent activation adapter must authenticate to this fixed account/container, fetch the digest-named report, verify locked retention and protected writer authority, bind target, request, identity and fresh timestamp, and repeat live revocation checks. Local `verified: true` and a caller-selected URL must never authorize runners. Then permit one controlled acceptance job; general jobs remain disabled until that job proves the runtime boundary and stale credentials have been removed.
+
+Read-only revocation request example:
+
+```sh
+python3 src/revoke.py /Users/jon/alz/bootstrap/config/lab.local.json \
+  receipts/bootstrap.local.json --ticket YOUR-REVOCATION-REFERENCE \
+  --request requests/revoke.local.json
+```
+
+## Remaining installation prerequisites
+
+The repository is a reviewed implementation starting point, not proof of live Azure/GitHub acceptance. Before administrator execution: confirm the owner/operator identity inventory, connected networks, WireGuard recovery source ranges, provider registrations, quotas, budget notification recipient/scope, public environment reviewer/main-only policies and private execution repository isolation. Provider registration is **not automated by this source** and no tenant-wide security changes are supported. Cost alerts at $20 require explicit recipients/scope; no budget is silently created and alerts do not cap spend.
+
+Validate ARM schema/conditional-create behavior, post-seed secret-scoped RBAC, private vault routing/approval, actual RBAC propagation and immutable retention in a disposable install. Locked retention is deliberately irreversible for retained blobs; a ledger claim expires only after the one-day protection period, whereas approval validity must be at most one hour. Use unique receipt identities and claim names. Replay protection requires the actual locked policy, not just a receipt boolean.
+
+The separate private environment root must provision narrowly scoped apply identities/backends before environment workflows can be enabled. Public foundation apply and private environment execution have different authority. The dedicated single-node amd64 K3s proof accepts downtime. External ID, application gateway and ARM64 pools are later milestones.
+
+## Validation and release
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q src tests
+```
+
+Tests use in-memory transports and synthetic identifiers, including actual mocked create/re-plan and revocation/publication behavior. No tests invoke `az`, Terraform, GitHub or a live secret. Publish only after history/secrets/license review. Releases use a reviewed SemVer tag in this individual repository; no tag has been created and there is no implied remote version.
+
+See [receipt contract](docs/receipt-contract.md) and [API references](docs/references.md).
