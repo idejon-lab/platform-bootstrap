@@ -275,10 +275,14 @@ def desired(config):
         add(identity, "identity", {"location": region, "tags": tags}, True)
         identities[key] = {"id": identity, "client_id": {"$ref": identity + "#properties.clientId"},
                            "principal_id": {"$ref": identity + "#properties.principalId"}}
+    foundation = f"repo:{gh['owner']}@{gh['owner_id']}/{gh['foundation_repository']}@{gh['foundation_repository_id']}"
+    approval_id = gh['foundation_repository_id'] if gh['approval_repository'] == gh['foundation_repository'] else gh.get('approval_repository_id')
+    if not re.fullmatch(r"[1-9][0-9]*", str(approval_id)):
+        raise Refused("Expected immutable GitHub ID for approval_repository_id")
     subjects = {
-        "foundation_plan": f"repo:{gh['owner']}@{gh['owner_id']}/{gh['foundation_repository']}@{gh['foundation_repository_id']}:environment:foundation-plan",
-        "foundation_apply": f"repo:{gh['owner']}/{gh['foundation_repository']}:environment:foundation-apply",
-        "approval_writer": f"repo:{gh['owner']}/{gh['approval_repository']}:environment:foundation-approve",
+        "foundation_plan": foundation + ":environment:foundation-plan",
+        "foundation_apply": foundation + ":environment:foundation-apply",
+        "approval_writer": f"repo:{gh['owner']}@{gh['owner_id']}/{gh['approval_repository']}@{approval_id}:environment:foundation-approve",
         "private_executor": f"repo:{gh['owner']}/{gh['runner_execution_repository']}:ref:refs/heads/{gh['default_branch']}",
     }
     for key, subject in subjects.items():

@@ -132,7 +132,8 @@ class BootstrapTests(unittest.TestCase):
         fics = [op for op in request["operations"] if "/federatedIdentityCredentials/" in op["id"]]
         self.assertEqual(4, len(fics))
         subjects = {op["body"]["properties"]["subject"] for op in fics}
-        self.assertIn("repo:idejon-lab/platform-configs:environment:foundation-approve", subjects)
+        self.assertIn("repo:idejon-lab@123/platform-configs@456:environment:foundation-approve", subjects)
+        self.assertIn("repo:idejon-lab@123/platform-configs@456:environment:foundation-apply", subjects)
         self.assertIn("repo:idejon-lab/platform-execution:ref:refs/heads/main", subjects)
         self.assertFalse(any("*" in sub for sub in subjects))
 
