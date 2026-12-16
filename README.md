@@ -47,6 +47,16 @@ Named objects carry an ownership hash derived from project and subscription. Sto
 
 Public GitHub OIDC subjects use fixed environments `foundation-plan`, `foundation-apply`, `foundation-approve`. Private executor subject is the fixed `platform-execution` repository `main` ref; it has no production apply rights. Each federation audience is exactly `api://AzureADTokenExchange`, issuer exactly `https://token.actions.githubusercontent.com`, with no subject wildcards. Workflows must independently verify reviewer and branch policies. Public fork PR jobs never request these identities.
 
+## Development environments
+
+For each name in `ENVIRONMENTS` (now `dev01`) bootstrap creates `rg-idejon-lab-dev01`, an identity with
+Contributor on that group only, and `dev01-state` and `dev01-plans` containers in a second storage
+account with public network access disabled and shared keys off. The identity trusts the execution
+repository's `main` branch, so set `github.runner_execution_repository_id` in the manifest. Free private
+repositories have no branch protection or environment reviewers: anyone who can push to that `main` can
+use any environment identity. The private endpoint and DNS zone for the account belong to the
+foundation. `private_executor` is not used for environment deployment.
+
 ## ARC secret handoff and revocation
 
 The dedicated organization-owned GitHub App is installed **only** on private `idejon-lab/platform-execution`; ARC uses that repository's `githubConfigUrl`. The app needs repository Administration: write and Metadata: read for repository-scoped ARC. Organization ownership does not imply organization-wide runner access. The app key never appears in this repository, Terraform variables/state or bootstrap outputs.
