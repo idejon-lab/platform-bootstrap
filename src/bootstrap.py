@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # BLAST RADIUS: subscription
-# Scope: Explicit subscription, two named resource groups, owned storage/vault/UAMIs and scoped RBAC only. No tenant writes.
+# Scope: Explicit subscription, the bootstrap, management and environment resource groups, owned storage/vault/UAMIs
+# and scoped RBAC only. No tenant writes.
 # TICKET: A real administrator change reference is mandatory in each saved request and execution.
 """Reviewable Azure administrator bootstrap. Default mode performs GETs only.
 
@@ -37,6 +38,7 @@ ROLES = {
 VERSIONS = {"rg": "2022-09-01", "storage": "2023-05-01", "identity": "2023-01-31",
             "vault": "2023-07-01", "rbac": "2022-04-01"}
 IDENTITIES = ("foundation_plan", "foundation_apply", "approval_writer", "private_executor", "enrollment")
+ENVIRONMENTS = ("dev01",)
 
 
 class Refused(RuntimeError):
@@ -101,7 +103,7 @@ def validate_manifest(config):
     for field in ("foundation_repository", "approval_repository", "runner_execution_repository"):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", gh.get(field, "")):
             raise Refused(f"Invalid {field}")
-    for field in ("owner_id", "foundation_repository_id"):
+    for field in ("owner_id", "foundation_repository_id", "runner_execution_repository_id"):
         if not re.fullmatch(r"[1-9][0-9]*", str(gh.get(field, ""))):
             raise Refused(f"Expected immutable GitHub ID for {field}")
     if gh.get("runner_execution_visibility") != "private":
@@ -326,6 +328,58 @@ def desired(config):
     for administrator in az["administrator_object_ids"]:
         for key in ("proof", "bootstrap_artifacts"):
             role("administrator-" + administrator, container_scope(key), "blob_contributor", administrator)
+    # Per-environment execution. Each environment gets its own resource group and identity;
+    # state and saved plans live in a second account with no public network access.
+    # Free private repositories have no environment reviewers, so every environment
+    # identity trusts the execution repository's main branch.
+    env_storage_name = "stidejonlabenv" + suffix
+    env_storage = rg + "/providers/Microsoft.Storage/storageAccounts/" + env_storage_name
+    add(env_storage, "storage", {"location": region, "tags": tags, "kind": "StorageV2", "sku": {"name": "Standard_LRS"},
+        "properties": {"supportsHttpsTrafficOnly": True, "minimumTlsVersion": "TLS1_2", "allowSharedKeyAccess": False,
+                       "allowBlobPublicAccess": False, "defaultToOAuthAuthentication": True, "publicNetworkAccess": "Disabled",
+                       "networkAcls": {"bypass": "None", "defaultAction": "Deny"}}}, True)
+    add(env_storage + "/blobServices/default", "storage", {"properties": {"isVersioningEnabled": True,
+        "deleteRetentionPolicy": {"enabled": True, "days": 7}, "containerDeleteRetentionPolicy": {"enabled": True, "days": 7}}})
+    environments = {}
+    for env in ENVIRONMENTS:
+        env_rg_name = f"rg-{project}-{env}"
+        env_rg = sub + "/resourceGroups/" + env_rg_name
+        add(env_rg, "rg", {"location": region, "tags": tags}, True)
+        identity = rg + f"/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-{project}-{env}"
+        add(identity, "identity", {"location": region, "tags": tags}, True)
+        principal = {"$ref": identity + "#properties.principalId"}
+        add(identity + "/federatedIdentityCredentials/github", "identity", {"properties": {
+            "issuer": "https://token.actions.githubusercontent.com",
+            "subject": f"repo:{gh['owner']}@{gh['owner_id']}/{gh['runner_execution_repository']}@{gh['runner_execution_repository_id']}"
+                       f":ref:refs/heads/{gh['default_branch']}",
+            "audiences": ["api://AzureADTokenExchange"]}})
+        names = {"state": f"{env}-state", "plans": f"{env}-plans"}
+        for name in names.values():
+            add(env_storage + "/blobServices/default/containers/" + name, "storage", {"properties": {"publicAccess": "None"}})
+
+        def grant_env(scope, role_name):
+            name = str(uuid.uuid5(uuid.NAMESPACE_URL, project + ":" + env + ":" + scope + ":" + role_name))
+            add(scope + "/providers/Microsoft.Authorization/roleAssignments/" + name, "rbac", {"properties": {
+                "roleDefinitionId": sub + "/providers/Microsoft.Authorization/roleDefinitions/" + ROLES[role_name],
+                "principalId": principal, "principalType": "ServicePrincipal"}})
+
+        grant_env(env_rg, "contributor")
+        grant_env(env_storage, "reader")
+        for name in names.values():
+            grant_env(env_storage + "/blobServices/default/containers/" + name, "blob_contributor")
+        # One-time plan claims use the existing locked ledger, which needs a policy read.
+        grant_env(storage, "reader")
+        grant_env(container_scope("consumption"), "blob_contributor")
+        environments[env] = {"resource_group": {"name": env_rg_name, "id": env_rg},
+            "identity": {"id": identity, "client_id": {"$ref": identity + "#properties.clientId"}, "principal_id": principal},
+            "state": {"storage_account_name": env_storage_name, "storage_account_id": env_storage,
+                      "state_container": names["state"], "plans_container": names["plans"]}}
+    add(env_storage + "/managementPolicies/default", "storage", {"properties": {"policy": {"rules": [{
+        "enabled": True, "name": "expire-private-plans", "type": "Lifecycle", "definition": {
+            "filters": {"blobTypes": ["blockBlob"], "prefixMatch": [f"{env}-plans/" for env in ENVIRONMENTS]},
+            "actions": {"baseBlob": {"delete": {"daysAfterModificationGreaterThan": 1}},
+                        "version": {"delete": {"daysAfterCreationGreaterThan": 1}},
+                        "snapshot": {"delete": {"daysAfterCreationGreaterThan": 1}}}}}]}}})
     receipt = {"schema_version": 1, "project": project, "tenant_id": az["workforce_tenant_id"],
         "subscription_id": az["subscription_id"], "region": region,
         "resource_groups": {"bootstrap": {"name": bootstrap_rg, "id": rg}, "management": {"name": management_rg, "id": mgmt}},
@@ -333,7 +387,7 @@ def desired(config):
             "container_name": containers["state"], "key": "foundation/management.tfstate", "use_oidc": True, "use_azuread_auth": True},
         "artifact_storage": {"resource_group_name": bootstrap_rg, "account_name": storage_name,
             **{key + "_container": value for key, value in containers.items() if key != "state"}},
-        "identities": identities, "vault": {"id": vault, "name": vault_name, "uri": f"https://{vault_name}.vault.azure.net/",
+        "identities": identities, "environments": environments, "vault": {"id": vault, "name": vault_name, "uri": f"https://{vault_name}.vault.azure.net/",
             "arc_secret_name": secret_name, "enrollment_secret_assignment_id": enrollment_secret_assignment},
         "github": {**{x: gh[x] for x in ("owner", "foundation_repository", "approval_repository", "runner_execution_repository", "default_branch")},
             "plan_environment": "foundation-plan", "apply_environment": "foundation-apply", "approval_environment": "foundation-approve"},

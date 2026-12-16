@@ -24,7 +24,7 @@ def config():
         "subscription_id": "22222222-2222-4222-8222-222222222222",
         "administrator_object_ids": ["33333333-3333-4333-8333-333333333333"], "region": "northcentralus"},
         "github": {"owner": "idejon-lab", "default_branch": "main", "foundation_repository": "platform-configs",
-            "owner_id": "123", "foundation_repository_id": "456",
+            "owner_id": "123", "foundation_repository_id": "456", "runner_execution_repository_id": "789",
             "approval_repository": "platform-configs", "runner_execution_repository": "platform-execution", "runner_execution_visibility": "private"},
         "state": {"bootstrap": {"resource_group_name": "rg-idejon-lab-bootstrap", "storage_account_name": None,
             "container_name": "foundation-state", "shared_key_enabled": False, "anonymous_access_enabled": False},
@@ -130,12 +130,28 @@ class BootstrapTests(unittest.TestCase):
         request = self.plan()
         self.assertTrue(all(call[0] == "GET" for call in self.azure.calls))
         fics = [op for op in request["operations"] if "/federatedIdentityCredentials/" in op["id"]]
-        self.assertEqual(4, len(fics))
+        self.assertEqual(5, len(fics))
         subjects = {op["body"]["properties"]["subject"] for op in fics}
         self.assertIn("repo:idejon-lab@123/platform-configs@456:environment:foundation-approve", subjects)
         self.assertIn("repo:idejon-lab@123/platform-configs@456:environment:foundation-apply", subjects)
         self.assertIn("repo:idejon-lab/platform-execution:ref:refs/heads/main", subjects)
         self.assertFalse(any("*" in sub for sub in subjects))
+
+    def test_environment_identity_is_confined_to_its_group_and_private_state(self):
+        resources, receipt = b.desired(config())
+        env = receipt["environments"]["dev01"]
+        self.assertNotIn("dev01", receipt["identities"])  # existing receipts stay valid
+        principal = env["identity"]["principal_id"]
+        roles = [r for r in resources if "/roleAssignments/" in r["id"] and r["body"]["properties"]["principalId"] == principal]
+        contributor = [r["id"] for r in roles if r["body"]["properties"]["roleDefinitionId"].endswith(b.ROLES["contributor"])]
+        self.assertEqual(1, len(contributor))
+        self.assertTrue(contributor[0].startswith(env["resource_group"]["id"] + "/providers/Microsoft.Authorization/"))
+        self.assertFalse([r for r in roles if "/vaults/" in r["id"] or "/containers/foundation-state/" in r["id"]])
+        account = next(r for r in resources if r["id"] == env["state"]["storage_account_id"])
+        self.assertEqual("Disabled", account["body"]["properties"]["publicNetworkAccess"])
+        self.assertFalse(account["body"]["properties"]["allowSharedKeyAccess"])
+        subject = next(r for r in resources if r["id"].endswith("id-idejon-lab-dev01/federatedIdentityCredentials/github"))
+        self.assertEqual("repo:idejon-lab@123/platform-execution@789:ref:refs/heads/main", subject["body"]["properties"]["subject"])
 
     def test_readonly_transport_cannot_put(self):
         with mock.patch("subprocess.run") as process:
@@ -171,8 +187,9 @@ class BootstrapTests(unittest.TestCase):
         resources, receipt = b.desired(self.cfg)
         roles = [op for op in resources if "/roleAssignments/" in op["id"]]
         contributor = [op for op in roles if op["body"]["properties"]["roleDefinitionId"].endswith(b.ROLES["contributor"])]
-        self.assertEqual(1, len(contributor))
-        self.assertTrue(contributor[0]["id"].startswith(receipt["resource_groups"]["management"]["id"] + "/providers/"))
+        scopes = sorted(op["id"].split("/providers/Microsoft.Authorization/")[0] for op in contributor)
+        self.assertEqual(sorted([receipt["resource_groups"]["management"]["id"],
+                                 receipt["environments"]["dev01"]["resource_group"]["id"]]), scopes)
         approval_roles = [op for op in roles if "/containers/deployment-approvals/" in op["id"]]
         private_ref = receipt["identities"]["private_executor"]["principal_id"]
         private_approval = [op for op in approval_roles if op["body"]["properties"]["principalId"] == private_ref]
