@@ -1,15 +1,15 @@
 # platform-bootstrap
 
-Administrator bootstrap **source for review**, not a deployed service. It establishes persistent Azure prerequisites so public GitHub runners can provision a dedicated development runner foundation. It never creates tenant applications, consents, directory roles, GitHub organizations, secrets, Terraform state contents or private runner registrations.
+Administrator bootstrap source. Its resources are deployed; it is not a running service. It establishes persistent Azure prerequisites so public GitHub runners can provision a dedicated development runner foundation. It never creates tenant applications, consents, directory roles, GitHub organizations, secrets, Terraform state contents or private runner registrations.
 
-This public repository is published under MIT and contains no cloud credentials. CI only runs mocked unit tests. No cloud mutations have been performed by this source while authoring it. Publication is not deployment acceptance; no SemVer release tag has been created.
+This public repository is published under MIT and contains no cloud credentials. CI only runs mocked unit tests. Publication is not deployment acceptance; no SemVer release tag has been created.
 
 ## Read-only planning
 
 Requires Python 3.11+ and Azure CLI in the operator's already authenticated session. It never signs in or selects a subscription. Use the project manifest, with real values only in the ignored local file. Supply a real change/ticket reference, administrator object IDs and narrow public IPv4 source CIDRs for WireGuard recovery; the example intentionally cannot deploy. Recovery source CIDRs never become vault public access rules.
 
 ```sh
-python3 src/bootstrap.py /Users/jon/alz/bootstrap/config/lab.local.json \
+python3 src/bootstrap.py /Users/jon/source/alz/bootstrap/config/lab.local.json \
   --ticket YOUR-CHANGE-REFERENCE --request requests/bootstrap.local.json
 ```
 
@@ -56,7 +56,7 @@ Initial bootstrap grants **no secret-read access**. First deploy the foundation 
 Then `src/grant.py` creates a separately reviewed request only after explicit administrator seed-complete confirmation and the exact 32-hex version. Both planning and execution require the live vault's `publicNetworkAccess` to be `Disabled`. It never calls a secret-value API or widens the grant to the vault. Its short-lived request binds that version, target, UAMI, narrow role assignment, source and bootstrap receipt; the grant receipt carries the approved version for enrollment configuration. A second reviewed Terraform update enables the enrollment extension at zero runners. Secret-scoped RBAC applies to all versions of that named secret, so the enrollment service must independently fetch only the pinned version.
 
 ```sh
-python3 src/grant.py /Users/jon/alz/bootstrap/config/lab.local.json \
+python3 src/grant.py /Users/jon/source/alz/bootstrap/config/lab.local.json \
   receipts/bootstrap.local.json --ticket YOUR-POST-SEED-REFERENCE \
   --secret-version EXACT-32-HEX-VERSION --administrator-confirms-secret-seeded \
   --request requests/grant-enrollment.local.json
@@ -66,10 +66,12 @@ Enrollment begins with zero schedulable runners. After private enrollment delive
 
 A second separately reviewed publication request rechecks authority and writes the exact nonsecret report to a content-addressed blob in the immutable proof container with `If-None-Match: *`. The resulting location record remains **non-authorizing**. The independent activation adapter must authenticate to this fixed account/container, fetch the digest-named report, verify locked retention and protected writer authority, bind target, request, identity and fresh timestamp, and repeat live revocation checks. Local `verified: true` and a caller-selected URL must never authorize runners. Then permit one controlled acceptance job; general jobs remain disabled until that job proves the runtime boundary and stale credentials have been removed.
 
+A revocation request expires after 15 minutes. Request and receipt files are never overwritten, so delete an expired request file before planning again.
+
 Read-only revocation request example:
 
 ```sh
-python3 src/revoke.py /Users/jon/alz/bootstrap/config/lab.local.json \
+python3 src/revoke.py /Users/jon/source/alz/bootstrap/config/lab.local.json \
   receipts/bootstrap.local.json --ticket YOUR-REVOCATION-REFERENCE \
   --request requests/revoke.local.json
 ```
