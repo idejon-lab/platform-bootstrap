@@ -97,6 +97,7 @@ class BootstrapTests(unittest.TestCase):
             actions[kind]['delete'][field] = 1.0
         self.assertTrue(b.subset(resource['body'], actual))
         transport = FakeAzure(cfg)
+        transport.objects[b.desired(cfg)[1]['peering_grants']['management_virtual_network']['id']] = {'name': b.MANAGEMENT_VNET}
         transport.objects[resource['id']] = actual
         b.wait_ready(transport, resource, resource['body'], attempts=1)
         request = b.make_request(cfg, transport, 'lab-float-regression')
@@ -113,6 +114,187 @@ class BootstrapTests(unittest.TestCase):
     def setUp(self):
         self.cfg = config()
         self.azure = FakeAzure(self.cfg)
+        # The foundation creates the management VNet; planning needs it to exist.
+        self.management_vnet = b.desired(self.cfg)[1]["peering_grants"]["management_virtual_network"]["id"]
+        self.azure.objects[self.management_vnet] = {"name": b.MANAGEMENT_VNET}
+
+    def test_peering_role_has_only_remote_peer_action_and_narrow_scopes(self):
+        resources, receipt = b.desired(config())
+        sub = "/subscriptions/" + self.cfg["azure"]["subscription_id"]
+        role_id = receipt["peering_grants"]["role_definition"]["id"]
+        operation_id = receipt["peering_grants"]["role_definition"]["operation_id"]
+        self.assertTrue(role_id.startswith(sub + "/providers/Microsoft.Authorization/roleDefinitions/"))
+        self.assertTrue(operation_id.startswith(receipt["resource_groups"]["management"]["id"] + "/providers/Microsoft.Authorization/roleDefinitions/"))
+        self.assertEqual(role_id.rsplit("/", 1)[1], operation_id.rsplit("/", 1)[1])
+        role_index = next(i for i, r in enumerate(resources) if r["id"] == operation_id)
+        props = resources[role_index]["body"]["properties"]
+        self.assertEqual("idejon-lab-vnet-remote-peer", props["roleName"])
+        self.assertEqual("CustomRole", props["type"])
+        self.assertIn("remote side of a peering only", props["description"])
+        self.assertEqual([{"actions": ["Microsoft.Network/virtualNetworks/peer/action"], "notActions": [],
+                           "dataActions": [], "notDataActions": []}], props["permissions"])
+        self.assertEqual(sorted([receipt["resource_groups"]["management"]["id"],
+                                 receipt["environments"]["dev01"]["resource_group"]["id"]]),
+                         sorted(props["assignableScopes"]))
+        grants = [i for i, r in enumerate(resources) if r["body"].get("properties", {}).get("roleDefinitionId") == role_id]
+        self.assertEqual(2, len(grants))
+        self.assertTrue(all(i > role_index for i in grants))  # definition is created before any assignment
+
+    def test_peering_assignments_have_exact_principal_role_and_scope(self):
+        resources, receipt = b.desired(config())
+        role_id = receipt["peering_grants"]["role_definition"]["id"]
+        dev = receipt["environments"]["dev01"]
+        by_id = {r["id"]: r for r in resources}
+        identity_grant = by_id[dev["peering"]["identity_assignment_id"]]
+        self.assertEqual(role_id, identity_grant["body"]["properties"]["roleDefinitionId"])
+        self.assertEqual(dev["identity"]["principal_id"], identity_grant["body"]["properties"]["principalId"])
+        self.assertEqual(self.management_vnet, identity_grant["id"].split("/providers/Microsoft.Authorization/")[0])
+        apply_grant = by_id[dev["peering"]["foundation_apply_assignment_id"]]
+        self.assertEqual(role_id, apply_grant["body"]["properties"]["roleDefinitionId"])
+        self.assertEqual(receipt["identities"]["foundation_apply"]["principal_id"], apply_grant["body"]["properties"]["principalId"])
+        self.assertEqual(dev["resource_group"]["id"], apply_grant["id"].split("/providers/Microsoft.Authorization/")[0])
+        self.assertEqual(receipt["peering_grants"]["management_virtual_network"]["id"], self.management_vnet)
+        self.assertTrue(self.management_vnet.endswith("/resourceGroups/rg-idejon-lab-management/providers/Microsoft.Network/virtualNetworks/vnet-idejon-lab-management"))
+
+    def test_peering_grant_never_subscription_scope_or_builtin_network_role(self):
+        resources, receipt = b.desired(config())
+        sub = "/subscriptions/" + self.cfg["azure"]["subscription_id"]
+        assignments = [r for r in resources if "/providers/Microsoft.Authorization/roleAssignments/" in r["id"]]
+        self.assertFalse([r for r in assignments if r["id"].split("/providers/Microsoft.Authorization/")[0] == sub])
+        peer_assignments = [r for r in assignments if r["body"]["properties"]["roleDefinitionId"] == receipt["peering_grants"]["role_definition"]["id"]]
+        self.assertEqual(2, len(peer_assignments))
+        self.assertFalse([r for r in peer_assignments if r["body"]["properties"]["roleDefinitionId"].endswith("4d97b98b-1d4f-4787-a291-c67834d212e7")])
+        self.assertEqual(1, len([r for r in assignments if r["id"].startswith(self.management_vnet + "/providers/")]))
+
+    def test_present_management_vnet_creates_its_assignment(self):
+        request = self.plan()
+        self.assertTrue(request["management_vnet_present"])
+        self.assertFalse([op for op in request["operations"] if op["action"] == "defer"])
+        peering = request["receipt_template"]["environments"]["dev01"]["peering"]
+        self.assertEqual("create", next(op["action"] for op in request["operations"] if op["id"] == peering["identity_assignment_id"]))
+        self.assertFalse(peering["identity_grant_deferred"])
+        self.assertTrue(request["receipt_template"]["peering_grants"]["management_virtual_network"]["present_at_review"])
+
+    def test_deferred_assignment_is_not_written_while_other_resources_are(self):
+        del self.azure.objects[self.management_vnet]
+        request = self.plan()
+        self.assertFalse(request["management_vnet_present"])
+        peering = request["receipt_template"]["environments"]["dev01"]["peering"]
+        deferred = [op["id"] for op in request["operations"] if op["action"] == "defer"]
+        self.assertEqual([peering["identity_assignment_id"]], deferred)
+        self.assertFalse(any(call[1] in deferred for call in self.azure.calls))  # not even read at plan time
+        others = [op["action"] for op in request["operations"] if op["id"] not in deferred]
+        self.assertTrue(others and all(action in ("create", "lock") for action in others))  # everything else plans normally
+        self.assertTrue(peering["identity_grant_deferred"])
+        self.assertFalse(request["receipt_template"]["peering_grants"]["management_virtual_network"]["present_at_review"])
+        receipt = b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertFalse(any(call[0] == "PUT" and call[1] in deferred for call in self.azure.calls))
+        self.assertNotIn(deferred[0], self.azure.objects)
+        self.assertTrue(receipt["environments"]["dev01"]["peering"]["identity_grant_deferred"])
+        self.assertIn(peering["foundation_apply_assignment_id"], self.azure.objects)
+
+    def test_forged_defer_is_refused_outside_management_vnet_or_when_vnet_present(self):
+        request = self.plan()
+        forged = copy.deepcopy(request)
+        forged["operations"][0]["action"] = "defer"  # bootstrap resource group, not under the VNet
+        with self.assertRaisesRegex(b.Refused, "Invalid action"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+        identity = request["receipt_template"]["environments"]["dev01"]["peering"]["identity_assignment_id"]
+        forged = copy.deepcopy(request)
+        next(op for op in forged["operations"] if op["id"] == identity)["action"] = "defer"  # VNet present
+        with self.assertRaisesRegex(b.Refused, "Invalid action"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+
+    def test_forged_create_under_absent_vnet_is_refused(self):
+        del self.azure.objects[self.management_vnet]
+        request = self.plan()
+        identity = request["receipt_template"]["environments"]["dev01"]["peering"]["identity_assignment_id"]
+        forged = copy.deepcopy(request)
+        next(op for op in forged["operations"] if op["id"] == identity)["action"] = "create"
+        with self.assertRaisesRegex(b.Refused, "Invalid action"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+        forged = copy.deepcopy(request)
+        forged["management_vnet_present"] = True  # flag and receipt must agree
+        with self.assertRaisesRegex(b.Refused, "deviates"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+
+    def test_vnet_appearing_after_review_refuses_execution_without_writes(self):
+        del self.azure.objects[self.management_vnet]
+        request = self.plan()
+        self.azure.objects[self.management_vnet] = {"name": b.MANAGEMENT_VNET}
+        self.azure.calls.clear()
+        with self.assertRaisesRegex(b.Refused, "re-plan"):
+            b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertFalse(any(call[0] != "GET" for call in self.azure.calls))
+
+    def test_vnet_removed_after_review_refuses_execution_without_writes(self):
+        request = self.plan()
+        del self.azure.objects[self.management_vnet]
+        self.azure.calls.clear()
+        with self.assertRaisesRegex(b.Refused, "re-plan"):
+            b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertFalse(any(call[0] != "GET" for call in self.azure.calls))
+
+    def test_replan_after_deferred_execute_defers_again_and_skips_the_rest(self):
+        del self.azure.objects[self.management_vnet]
+        request = self.plan()
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        again = self.plan()
+        self.assertFalse(again["management_vnet_present"])
+        deferred = [op["id"] for op in again["operations"] if op["action"] == "defer"]
+        self.assertEqual([again["receipt_template"]["environments"]["dev01"]["peering"]["identity_assignment_id"]], deferred)
+        self.assertTrue(all(op["action"] == "skip" for op in again["operations"] if op["id"] not in deferred))
+
+    def test_plan_after_vnet_appears_creates_exactly_the_identity_assignment(self):
+        del self.azure.objects[self.management_vnet]
+        first = self.plan()
+        b.execute_request(first, self.cfg, self.azure, b.digest(first), "LAB-TEST-1", True)
+        self.azure.objects[self.management_vnet] = {"name": b.MANAGEMENT_VNET}
+        request = self.plan()
+        self.assertTrue(request["management_vnet_present"])
+        creates = [op["id"] for op in request["operations"] if op["action"] == "create"]
+        identity = request["receipt_template"]["environments"]["dev01"]["peering"]["identity_assignment_id"]
+        self.assertEqual([identity], creates)
+        self.assertFalse([op for op in request["operations"] if op["action"] == "defer"])
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertFalse(b.make_request(self.cfg, self.azure, "LAB-TEST-1")["receipt_template"]["environments"]["dev01"]["peering"]["identity_grant_deferred"])
+
+    def test_drifted_role_definition_is_refused(self):
+        request = self.plan()
+        role_op = request["receipt_template"]["peering_grants"]["role_definition"]["operation_id"]
+        body = next(op["body"] for op in request["operations"] if op["id"] == role_op)
+        drifted = copy.deepcopy(body)
+        drifted["properties"]["permissions"][0]["actions"].append("Microsoft.Network/virtualNetworks/read")
+        self.azure.objects[role_op] = drifted
+        with self.assertRaisesRegex(b.Refused, "drift"):
+            self.plan()
+
+    def test_missing_or_non_boolean_vnet_flag_is_refused(self):
+        request = self.plan()
+        for value in ("missing", "yes", 1):
+            forged = copy.deepcopy(request)
+            if value == "missing":
+                del forged["management_vnet_present"]
+            else:
+                forged["management_vnet_present"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(b.Refused, "boolean"):
+                b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+
+    def test_role_definition_is_written_before_both_assignments(self):
+        request = self.plan()
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        writes = [call[1] for call in self.azure.calls if call[0] == "PUT"]
+        peering = request["receipt_template"]["environments"]["dev01"]["peering"]
+        role_op = request["receipt_template"]["peering_grants"]["role_definition"]["operation_id"]
+        self.assertIn(role_op, writes)
+        self.assertLess(writes.index(role_op), writes.index(peering["identity_assignment_id"]))
+        self.assertLess(writes.index(role_op), writes.index(peering["foundation_apply_assignment_id"]))
+
+    def test_no_operation_at_bare_subscription_scope(self):
+        sub = "/subscriptions/" + self.cfg["azure"]["subscription_id"]
+        resources, _ = b.desired(config())
+        self.assertFalse([r["id"] for r in resources if r["id"].startswith(sub + "/providers/")])
+        self.assertFalse([op["id"] for op in self.plan()["operations"] if op["id"].startswith(sub + "/providers/")])
 
     def plan(self):
         return b.make_request(self.cfg, self.azure, "LAB-TEST-1")

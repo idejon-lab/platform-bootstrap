@@ -15,7 +15,7 @@ python3 src/bootstrap.py /Users/jon/source/alz/bootstrap/config/lab.local.json \
 
 Default mode performs `az account show` and ARM **GETs only**. It prints counts and the exact request SHA256; the private 0600 request contains every proposed resource, role scope, OIDC subject, irreversible operation and pre-write snapshot. It refuses unknown ownership, mismatched accounts, broad vault IP ranges and drift in an existing owned resource. It does not silently adopt or repair infrastructure. Save requests and receipts outside tracked source (the default `requests/` and `receipts/` directories are ignored).
 
-Resource creation is deterministic and safe to re-plan after a partial failure: matching owned resources become skips. On failure, stop and inspect privately, then generate/review a new request. Mutations are never automatically retried. GET retries are bounded; CLI calls have 60-second timeouts. Existing configuration drift requires a separate reviewed change.
+Resource creation is deterministic and safe to re-plan after a partial failure: matching owned resources become skips, and a peering assignment under a management VNet that is still absent becomes `defer` (not written, not read; see the peering paragraph). On failure, stop and inspect privately, then generate/review a new request. Mutations are never automatically retried. GET retries are bounded; CLI calls have 60-second timeouts. Existing configuration drift requires a separate reviewed change.
 
 ## Administrator boundary
 
@@ -37,7 +37,7 @@ Changing any source byte, input, target, role, ticket or proposed operation inva
 | Runner artifacts container | Enrollment identity Blob Reader only; artifacts must be nonsecret and content-verified |
 | Proof container | Declared administrators write; executor read; locked 1-day immutable retention |
 | `foundation_plan` UAMI | Reader on management RG, backend/plan data access, Reader on bootstrap storage metadata |
-| `foundation_apply` UAMI | Contributor on management RG only, backend/plan access, read approvals/write claims, Managed Identity Operator on enrollment UAMI only |
+| `foundation_apply` UAMI | Contributor on management RG and the peering role on each environment RG (below), backend/plan access, read approvals/write claims, Managed Identity Operator on enrollment UAMI only |
 | `approval_writer` UAMI | Read plans/storage policy metadata, write approval receipts; no infrastructure Contributor |
 | `private_executor` UAMI | Read plan/approval/proof content and storage policy metadata; write consumption claims; **no environment deployment rights yet** |
 | Enrollment UAMI | Initially nonsecret artifact Reader only; separately reviewed post-seed fixed ARC secret grant, then mandatory removal before runners |
@@ -50,12 +50,32 @@ Public GitHub OIDC subjects use fixed environments `foundation-plan`, `foundatio
 ## Development environments
 
 For each name in `ENVIRONMENTS` (now `dev01`) bootstrap creates `rg-idejon-lab-dev01`, an identity with
-Contributor on that group only, and `dev01-state` and `dev01-plans` containers in a second storage
+Contributor on that group, Reader on the environment state account and the bootstrap storage account, Blob Contributor on its own `dev01-state` and `dev01-plans` containers and on the bootstrap consumption container, and the peering grant described below. It also gets `dev01-state` and `dev01-plans` containers in a second storage
 account with public network access disabled and shared keys off. The identity trusts the execution
 repository's `main` branch, so set `github.runner_execution_repository_id` in the manifest. Free private
 repositories have no branch protection or environment reviewers: anyone who can push to that `main` can
 use any environment identity. The private endpoint and DNS zone for the account belong to the
 foundation. `private_executor` is not used for environment deployment.
+
+**Peering grant (implemented and offline-tested; not applied).** One custom role,
+`idejon-lab-vnet-remote-peer`, has the single action `Microsoft.Network/virtualNetworks/peer/action`.
+Its assignable scopes are `rg-idejon-lab-management` and each environment resource group, and it grants
+nothing else. The definition is written at the management resource group scope (`operation_id`); assignments
+reference the canonical subscription-form `id`. Two assignments use it: the environment identity (`dev01`) on the
+management VNet `vnet-idejon-lab-management`, and `foundation_apply` on each environment resource group, so that
+grant survives a destroy and recreate of the environment VNet. If the management VNet is absent, the plan marks
+only the VNet-scoped identity assignment `defer`: it is not written, the receipt sets `identity_grant_deferred`
+to `true`, and every other operation plans normally (the foundation creates the VNet, and on a fresh install it
+runs after bootstrap). Execution refuses if the VNet's presence changed since review. A deferred grant is not a
+grant: plan again after the foundation creates the VNet. The receipt records the role definition, both assignment
+IDs, and `present_at_review` under `peering_grants` and `environments.<name>.peering`. Peering itself is created
+by the roots, not by this tool.
+
+Two consequences, neither exercised live. (a) A second environment changes the role definition's assignable
+scopes. This tool refuses drift on existing resources, so adding an environment needs a separately reviewed change
+to how the role is updated; it is not a silent re-plan. (b) If execution stops after the role definition is created
+because an assignment PUT ran before the definition replicated, re-plan and execute again: the definition is then a
+`skip` and the remaining creates proceed.
 
 ## ARC secret handoff and revocation
 

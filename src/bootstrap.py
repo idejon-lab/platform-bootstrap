@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # BLAST RADIUS: subscription
 # Scope: Explicit subscription, the bootstrap, management and environment resource groups, owned storage/vault/UAMIs
-# and scoped RBAC only. No tenant writes.
+# and scoped RBAC only; it also writes one custom role definition (the peering role). No tenant writes.
 # TICKET: A real administrator change reference is mandatory in each saved request and execution.
 """Reviewable Azure administrator bootstrap. Default mode performs GETs only.
 
@@ -36,9 +36,15 @@ ROLES = {
     "secret_user": "4633458b-17de-408a-b874-0445c86b69e6",
 }
 VERSIONS = {"rg": "2022-09-01", "storage": "2023-05-01", "identity": "2023-01-31",
-            "vault": "2023-07-01", "rbac": "2022-04-01"}
+            "vault": "2023-07-01", "rbac": "2022-04-01", "network": "2023-05-01"}
 IDENTITIES = ("foundation_plan", "foundation_apply", "approval_writer", "private_executor", "enrollment")
 ENVIRONMENTS = ("dev01",)
+# Created by the foundation pipeline, never by bootstrap. Its absence refuses planning.
+MANAGEMENT_VNET = "vnet-idejon-lab-management"
+PEER_ACTION = "Microsoft.Network/virtualNetworks/peer/action"
+PEER_ROLE_NAME = "idejon-lab-vnet-remote-peer"
+PEER_ROLE_DESCRIPTION = ("Lets the holder name a virtual network as the remote side of a peering only. "
+                         "Grants no read, write or other network action.")
 
 
 class Refused(RuntimeError):
@@ -374,6 +380,30 @@ def desired(config):
             "identity": {"id": identity, "client_id": {"$ref": identity + "#properties.clientId"}, "principal_id": principal},
             "state": {"storage_account_name": env_storage_name, "storage_account_id": env_storage,
                       "state_container": names["state"], "plans_container": names["plans"]}}
+    # Peering needs local write plus peer/action on the remote VNet. One custom role holds only that
+    # action; it is assignable in the management RG and each environment RG, and the role definition
+    # is added after those groups so the assignments below follow it.
+    management_vnet = mgmt + "/providers/Microsoft.Network/virtualNetworks/" + MANAGEMENT_VNET
+    peer_role_guid = str(uuid.uuid5(uuid.NAMESPACE_URL, project + ":role:" + PEER_ROLE_NAME))
+    # Assignments use the canonical subscription-form ID; the definition is written at its first assignable scope.
+    peer_role = sub + "/providers/Microsoft.Authorization/roleDefinitions/" + peer_role_guid
+    peer_role_operation = mgmt + "/providers/Microsoft.Authorization/roleDefinitions/" + peer_role_guid
+    add(peer_role_operation, "rbac", {"properties": {"roleName": PEER_ROLE_NAME, "description": PEER_ROLE_DESCRIPTION,
+        "type": "CustomRole", "permissions": [{"actions": [PEER_ACTION], "notActions": [], "dataActions": [], "notDataActions": []}],
+        "assignableScopes": [mgmt] + [record["resource_group"]["id"] for record in environments.values()]}})
+
+    def grant_peer(key, scope, principal):
+        name = str(uuid.uuid5(uuid.NAMESPACE_URL, project + ":" + key + ":" + scope + ":" + PEER_ROLE_NAME))
+        return add(scope + "/providers/Microsoft.Authorization/roleAssignments/" + name, "rbac", {"properties": {
+            "roleDefinitionId": peer_role, "principalId": principal, "principalType": "ServicePrincipal"}})
+
+    for env, record in environments.items():
+        # The environment identity names the management VNet as remote; foundation_apply names the
+        # environment VNet as remote, so it is granted on the whole environment RG (survives VNet recreate).
+        identity_grant = grant_peer(env + "-identity", management_vnet, record["identity"]["principal_id"])
+        apply_grant = grant_peer("foundation_apply-" + env, record["resource_group"]["id"],
+                                 identities["foundation_apply"]["principal_id"])
+        record["peering"] = {"identity_assignment_id": identity_grant, "foundation_apply_assignment_id": apply_grant}
     add(env_storage + "/managementPolicies/default", "storage", {"properties": {"policy": {"rules": [{
         "enabled": True, "name": "expire-private-plans", "type": "Lifecycle", "definition": {
             "filters": {"blobTypes": ["blockBlob"], "prefixMatch": [f"{env}-plans/" for env in ENVIRONMENTS]},
@@ -387,7 +417,10 @@ def desired(config):
             "container_name": containers["state"], "key": "foundation/management.tfstate", "use_oidc": True, "use_azuread_auth": True},
         "artifact_storage": {"resource_group_name": bootstrap_rg, "account_name": storage_name,
             **{key + "_container": value for key, value in containers.items() if key != "state"}},
-        "identities": identities, "environments": environments, "vault": {"id": vault, "name": vault_name, "uri": f"https://{vault_name}.vault.azure.net/",
+        "identities": identities, "environments": environments,
+        "peering_grants": {"role_definition": {"name": PEER_ROLE_NAME, "id": peer_role, "operation_id": peer_role_operation},
+                           "management_virtual_network": {"name": MANAGEMENT_VNET, "id": management_vnet}},
+        "vault": {"id": vault, "name": vault_name, "uri": f"https://{vault_name}.vault.azure.net/",
             "arc_secret_name": secret_name, "enrollment_secret_assignment_id": enrollment_secret_assignment},
         "github": {**{x: gh[x] for x in ("owner", "foundation_repository", "approval_repository", "runner_execution_repository", "default_branch")},
             "plan_environment": "foundation-plan", "apply_environment": "foundation-apply", "approval_environment": "foundation-approve"},
@@ -454,16 +487,41 @@ def observed_shape(resource, actual):
     return project(resource["body"], actual)
 
 
+def management_vnet_id(receipt):
+    return receipt["peering_grants"]["management_virtual_network"]["id"]
+
+
+def set_vnet_state(receipt, present):
+    """Record the review-time VNet state in the receipt. An absent VNet defers only its own assignment."""
+    if not isinstance(present, bool):
+        raise Refused("Management VNet state must be recorded as a boolean")
+    receipt["peering_grants"]["management_virtual_network"]["present_at_review"] = present
+    for record in receipt["environments"].values():
+        # The grant is calculated (its ID is fixed) but NOT written while the VNet is absent.
+        record["peering"]["identity_grant_deferred"] = not present
+    return receipt
+
+
 def make_request(config, transport, ticket):
     ticket = valid_ticket(ticket)
     account_matches(transport, config)
     resources, receipt = desired(config)
+    # The foundation creates the management VNet, and on a fresh install it runs after bootstrap.
+    # So a missing VNet defers only operations scoped under it; everything else plans normally.
+    vnet = management_vnet_id(receipt)
+    present = transport.request("GET", vnet, VERSIONS["network"]) is not None
+    set_vnet_state(receipt, present)
     operations = []
     for resource in resources:
         if resource["method"] == "POST":
             actual = transport.request("GET", resource["id"].removesuffix("/lock"), resource["api_version"])
             state = (actual or {}).get("properties", {}).get("state")
             operations.append({**resource, "action": "skip" if state == "Locked" else "lock", "observed_state": state})
+            continue
+        if resource["id"].startswith(vnet + "/") and not present:
+            # Nothing is read under an absent parent: ARM's answer there is not reliably NotFound-shaped.
+            # The fixed observed value is digest(None), and execution never reads or writes this operation.
+            operations.append({**resource, "action": "defer", "observed_sha256": digest(None)})
             continue
         actual = transport.request("GET", resource["id"], resource["api_version"])
         observed = observed_shape(resource, actual)
@@ -478,6 +536,7 @@ def make_request(config, transport, ticket):
         "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat(),
         "manifest_sha256": digest(config), "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "tenant_id": config["azure"]["workforce_tenant_id"], "subscription_id": config["azure"]["subscription_id"],
+        "management_vnet_present": present,
         "operations": operations, "receipt_template": receipt}
 
 
@@ -496,12 +555,22 @@ def verify_request(request, config, confirmation, ticket):
     except (KeyError, ValueError, TypeError):
         raise Refused("Reviewed request expired or has invalid expiry") from None
     resources, receipt = desired(config)
+    set_vnet_state(receipt, request.get("management_vnet_present"))
     if request.get("receipt_template") != receipt or len(request.get("operations", [])) != len(resources):
         raise Refused("Request deviates from allowed bootstrap specification")
+    present = request["management_vnet_present"]
+    vnet = management_vnet_id(receipt)
     for operation, resource in zip(request["operations"], resources):
         if any(operation.get(k) != v for k, v in resource.items()):
             raise Refused("Arbitrary operation rejected")
-        allowed = ("skip", "lock") if resource["method"] == "POST" else ("skip", "create")
+        under_vnet = resource["id"].startswith(vnet + "/")
+        if resource["method"] == "POST":
+            allowed = ("skip", "lock")
+        elif under_vnet:
+            # Only the VNet-scoped operations may defer, and only while the VNet is absent.
+            allowed = ("skip", "create") if present else ("defer",)
+        else:
+            allowed = ("skip", "create")
         if operation.get("action") not in allowed:
             raise Refused("Invalid action")
 
@@ -524,6 +593,10 @@ def execute_request(request, config, transport, confirmation, ticket, allow_immu
     account_matches(transport, config, administrator=True)
     if not allow_immutable_lock and any(op["action"] == "lock" for op in request["operations"]):
         raise Refused("Locked retention is irreversible for existing blobs; explicit --allow-immutable-lock required")
+    # The VNet's presence decides which operations were reviewed; if it changed, the plan is stale.
+    vnet_now = transport.request("GET", management_vnet_id(request["receipt_template"]), VERSIONS["network"]) is not None
+    if vnet_now != request["management_vnet_present"]:
+        raise Refused("Management virtual network appeared or disappeared since review; re-plan")
     # Validate EVERY snapshot before the first write so drift doesn't produce a
     # partially applied new request. Creation is additionally conditional.
     for op in request["operations"]:
@@ -531,12 +604,14 @@ def execute_request(request, config, transport, confirmation, ticket, allow_immu
             actual = transport.request("GET", op["id"].removesuffix("/lock"), op["api_version"])
             if (actual or {}).get("properties", {}).get("state") != op["observed_state"]:
                 raise Refused("Immutability policy changed since review; re-plan")
+        elif op["action"] == "defer":
+            continue  # never read under the absent VNet; the VNet state check above guards it
         else:
             actual = transport.request("GET", op["id"], op["api_version"])
             if digest(observed_shape(op, actual)) != op["observed_sha256"]:
                 raise Refused("Resource changed since review; re-plan before any write")
     for op in request["operations"]:
-        if op["action"] == "skip":
+        if op["action"] in ("skip", "defer"):
             continue
         if op["action"] == "lock":
             policy = transport.request("GET", op["id"].removesuffix("/lock"), op["api_version"])
@@ -654,7 +729,8 @@ def main(argv=None):
             if args.request:
                 write_private(args.request, request)
             summary = {"mode": "read-only", "request_sha256": digest(request), "operation_counts": {
-                action: sum(op["action"] == action for op in request["operations"]) for action in ("create", "skip", "lock")},
+                action: sum(op["action"] == action for op in request["operations"]) for action in ("create", "skip", "lock", "defer")},
+                "management_vnet_present": request["management_vnet_present"],
                 "request_saved": bool(args.request), "runner_activation_authorized": False}
             print(json.dumps(summary, indent=2))
         return 0
