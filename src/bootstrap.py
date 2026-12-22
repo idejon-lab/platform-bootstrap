@@ -140,7 +140,9 @@ class Azure:
                                 capture_output=True, text=True, check=False, timeout=60)
         if result.returncode:
             # Azure diagnostics may contain response payloads. Do not copy them into receipts/logs.
-            missing = any(code in result.stderr for code in ("ResourceNotFound", "ResourceGroupNotFound", "NotFound"))
+            # A role definition that does not exist answers RoleDefinitionDoesNotExist, not a NotFound code.
+            missing = any(code in result.stderr for code in (
+                "ResourceNotFound", "ResourceGroupNotFound", "NotFound", "RoleDefinitionDoesNotExist"))
             if args[:1] == ["rest"] and "GET" in args and missing:
                 return None
             transient = any(code in result.stderr for code in ("TooManyRequests", "ServerBusy", "InternalServerError", "ServiceUnavailable"))
