@@ -10,6 +10,8 @@ Generated only after administrator execution and post-write verification. A real
 | `backend` | `{resource_group_name, storage_account_name, container_name, key, use_oidc:true, use_azuread_auth:true}` |
 | `artifact_storage` | `{resource_group_name, account_name, plans_container, approvals_container, consumption_container, bootstrap_artifacts_container, proof_container}` |
 | `identities` | `foundation_plan`, `foundation_apply`, `approval_writer`, `private_executor`, `enrollment`, each `{id,client_id,principal_id}` |
+| `environments.<name>` | `resource_group`, `identity`, `state`, and `peering` `{identity_assignment_id, identity_grant_deferred, foundation_apply_assignment_id}` |
+| `peering_grants` | `role_definition` `{name:"idejon-lab-vnet-remote-peer", id, operation_id}` (single `peer/action`; `id` is the subscription-form ID used by assignments, `operation_id` is the management-RG path the definition is written to) and `management_virtual_network` `{name, id, present_at_review}`. Assignment IDs are under `environments.<name>.peering`, where `identity_grant_deferred:true` means the identity assignment was NOT granted: the ID is calculated only |
 | `vault` | `{id,name,uri,arc_secret_name,enrollment_secret_assignment_id}`; stable assignment ID is calculated but not granted during initial bootstrap; no secret value or version |
 | `github` | `{owner,foundation_repository,approval_repository,runner_execution_repository,default_branch,plan_environment,apply_environment,approval_environment}` |
 | `request_sha256`, `generated_at` | Exact reviewed request digest and verification timestamp |
