@@ -341,6 +341,25 @@ class BootstrapTests(unittest.TestCase):
                 b.Azure().request("PUT", "/subscriptions/example", "2022-04-01", {})
             process.assert_not_called()
 
+    def test_absent_role_definition_reads_as_missing_and_other_errors_refuse(self):
+        # The text Azure returned on 22 December 2026 for a role definition that does not exist.
+        absent = ('ERROR: Not Found({"error":{"code":"RoleDefinitionDoesNotExist","message":"The specified role '
+                  'definition with ID \'00000000-0000-4000-8000-000000000000\' does not exist."}})')
+        role = "/subscriptions/example/resourceGroups/rg/providers/Microsoft.Authorization/roleDefinitions/x"
+
+        def failed(stderr):
+            return mock.Mock(returncode=1, stderr=stderr, stdout="")
+
+        with mock.patch("subprocess.run", return_value=failed(absent)):
+            self.assertIsNone(b.Azure().request("GET", role, "2022-04-01"))
+            # Only a read may be answered "missing"; the same text on a write is a failure.
+            with self.assertRaises(b.Refused):
+                b.Azure(write=True).request("PUT", role, "2022-04-01", {})
+        with mock.patch("subprocess.run", return_value=failed(
+                'ERROR: Forbidden({"error":{"code":"AuthorizationFailed","message":"denied"}})')):
+            with self.assertRaisesRegex(b.Refused, "inspect privately"):
+                b.Azure().request("GET", role, "2022-04-01")
+
     def test_unknown_owner_never_adopted(self):
         resources, _ = b.desired(self.cfg)
         self.azure.objects[resources[0]["id"]] = {"location": "northcentralus", "tags": {"project": "someone-else"}}
