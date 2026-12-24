@@ -58,7 +58,7 @@ repositories have no branch protection or environment reviewers: anyone who can 
 use any environment identity. The private endpoint and DNS zone for the account belong to the
 foundation. `private_executor` is not used for environment deployment.
 
-**Peering grant (implemented and offline-tested; not applied).** One custom role,
+**Peering grant (applied to the lab installation on 22 December 2026 and read back).** One custom role,
 `idejon-lab-vnet-remote-peer`, has the single action `Microsoft.Network/virtualNetworks/peer/action`.
 Its assignable scopes are `rg-idejon-lab-management` and each environment resource group, and it grants
 nothing else. The definition is written at the management resource group scope (`operation_id`); assignments
@@ -80,7 +80,9 @@ because an assignment PUT ran before the definition replicated, re-plan and exec
 
 ## Session endpoint grants
 
-**Implemented and offline-tested; not applied.** The lab's private endpoints are to be created per working
+**Applied to the lab installation on 23 December 2026 and read back; the identity has not been used yet.**
+Azure accepted both role definitions and all six assignments as written, and the identity holds exactly those
+six. The lab's private endpoints are to be created per working
 session and removed nightly by one identity, `id-idejon-lab-session`, with no approval step. Microsoft documents
 that a private endpoint connection is approved at creation when the creator holds the target's
 `PrivateEndpointConnectionsApproval/action`; this installation has not exercised that yet. The identity trusts only
