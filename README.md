@@ -40,12 +40,13 @@ Changing any source byte, input, target, role, ticket or proposed operation inva
 | `foundation_apply` UAMI | Contributor on management RG and the peering role on each environment RG (below), backend/plan access, read approvals/write claims, Managed Identity Operator on enrollment UAMI only |
 | `approval_writer` UAMI | Read plans/storage policy metadata, write approval receipts; no infrastructure Contributor |
 | `private_executor` UAMI | Read plan/approval/proof content and storage policy metadata; write consumption claims; **no environment deployment rights yet** |
+| Session UAMI (`id-idejon-lab-session`) | Two custom roles (below): private endpoints in the management RG; join on one subnet and two private DNS zones; connection approval on the vault and the environment state account. No data access, no Contributor |
 | Enrollment UAMI | Initially nonsecret artifact Reader only; separately reviewed post-seed fixed ARC secret grant, then mandatory removal before runners |
 | ARC vault | RBAC model, purge protection, soft delete, public network disabled from creation, default deny/no bypass, empty IP rules |
 
-Named objects carry an ownership hash derived from project and subscription. Storage/vault names are deterministic unless a storage name is explicitly supplied. Child resources are accepted only after their owned parents and their exact expected configuration match. Vault public network access is disabled from creation: there is no public seeding window. Its private endpoint is a separate foundation dependency, and the operator must approve that connection as an administrator; management-RG Contributor does not imply approval authority at the vault.
+Named objects carry an ownership hash derived from project and subscription. Storage/vault names are deterministic unless a storage name is explicitly supplied. Child resources are accepted only after their owned parents and their exact expected configuration match. Vault public network access is disabled from creation: there is no public seeding window. Its private endpoint is created outside this tool. Management-RG Contributor does not imply approval authority at the vault: a connection is approved by an administrator. The session identity holds the approval action on the vault so that connections it creates are expected to be approved at creation; that has not been exercised live (see Session endpoint grants).
 
-Public GitHub OIDC subjects use fixed environments `foundation-plan`, `foundation-apply`, `foundation-approve`. Private executor subject is the fixed `platform-execution` repository `main` ref; it has no production apply rights. Each federation audience is exactly `api://AzureADTokenExchange`, issuer exactly `https://token.actions.githubusercontent.com`, with no subject wildcards. Workflows must independently verify reviewer and branch policies. Public fork PR jobs never request these identities.
+Public GitHub OIDC subjects use fixed environments `foundation-plan`, `foundation-apply`, `foundation-approve` and `foundation-session`. Private executor subject is the fixed `platform-execution` repository `main` ref; it has no production apply rights. Each federation audience is exactly `api://AzureADTokenExchange`, issuer exactly `https://token.actions.githubusercontent.com`, with no subject wildcards. Workflows must independently verify reviewer and branch policies. Public fork PR jobs never request these identities.
 
 ## Development environments
 
@@ -76,6 +77,50 @@ scopes. This tool refuses drift on existing resources, so adding an environment 
 to how the role is updated; it is not a silent re-plan. (b) If execution stops after the role definition is created
 because an assignment PUT ran before the definition replicated, re-plan and execute again: the definition is then a
 `skip` and the remaining creates proceed.
+
+## Session endpoint grants
+
+**Implemented and offline-tested; not applied.** The lab's private endpoints are to be created per working
+session and removed nightly by one identity, `id-idejon-lab-session`, with no approval step. Microsoft documents
+that a private endpoint connection is approved at creation when the creator holds the target's
+`PrivateEndpointConnectionsApproval/action`; this installation has not exercised that yet. The identity trusts only
+`repo:<owner>/<foundation repository>:environment:foundation-session` (immutable IDs included, as for the other
+environments). That environment must allow `main` only; it is meant to run with no reviewer, so a scheduled
+removal can run unattended. Bootstrap does not create or check the GitHub environment.
+
+Two custom roles, each written at the management resource group scope and referenced by its subscription-form ID:
+
+| Role | Actions | Assignable scopes | Assigned on |
+|---|---|---|---|
+| `idejon-lab-session-endpoints` | Private endpoint read, write, delete; private DNS zone group read, write, delete; network interface read; resource group read | Management RG | Management RG |
+| `idejon-lab-session-link` | Subnet read and join; private DNS zone read and join; vault read and connection approval; storage account read and connection approval | Management RG, bootstrap RG | `snet-private-endpoints`; `privatelink.vaultcore.azure.net`; `privatelink.blob.core.windows.net`; the vault; the environment state account |
+
+The link role is never assigned on a resource group, so the identity cannot place an endpoint in another subnet,
+join another zone, or approve on another resource, including the foundation state account. Its assignable
+scopes are still the two resource groups, as for the peering role: whether ARM accepts single resources that
+do not exist yet as assignable scopes was not confirmed. So the definition would permit a wider assignment by
+anyone who can already write role assignments there; this tool makes none, and the tests pin that. Neither role holds
+a data action, a secret, key or blob action, or a role-assignment action.
+
+What the approval grant changes: the session identity can approve **any** pending connection to the vault or the
+environment state account, not only the lab's own. It gives no data access; secrets and blobs still need their
+own roles. Consumers should list the connections on both targets and refuse to continue if one is foreign.
+
+The subnet and the two DNS zones are created by the foundation, like the management VNet. If one is absent the
+plan marks only its own assignment `defer`: nothing under it is read or written, the receipt sets
+`grant_deferred` to `true` for that target, and every other operation plans normally. A subnet under an absent
+VNet is recorded absent without being read. Execution refuses if any target's presence changed since review.
+A deferred grant is not a grant: plan again after the foundation creates the target. The plan summary prints
+`session_targets_present` with one boolean per target.
+
+The identity is recorded under `session_grants`, not `identities`, so receipts saved before this change still
+pass the receipt check in `revoke.py` and `grant.py`. That check now resolves only the fields it compares, so it
+also passes between merging this source and applying it, while the session identity does not exist. On an installation that already has everything else, the plan shows ten
+creates: the identity, its federated credential, two role definitions and six assignments.
+
+Not verified live: whether Key Vault and Storage accept the approval action alone at endpoint creation (Microsoft
+notes some services check `privateEndpointConnections/write`), and whether creating an endpoint with a DNS zone
+group needs an action beyond those listed. A refused create names the missing action.
 
 ## ARC secret handoff and revocation
 

@@ -117,6 +117,14 @@ class BootstrapTests(unittest.TestCase):
         # The foundation creates the management VNet; planning needs it to exist.
         self.management_vnet = b.desired(self.cfg)[1]["peering_grants"]["management_virtual_network"]["id"]
         self.azure.objects[self.management_vnet] = {"name": b.MANAGEMENT_VNET}
+        # It also creates the private-endpoints subnet and the private DNS zones the session grants name.
+        self.session_targets = {key: target["id"] for key, target in
+                                b.desired(self.cfg)[1]["session_grants"]["foundation_targets"].items()}
+        for target in self.session_targets.values():
+            self.azure.objects[target] = {"name": target.rsplit("/", 1)[1]}
+
+    def session(self, request):
+        return request["receipt_template"]["session_grants"]
 
     def test_peering_role_has_only_remote_peer_action_and_narrow_scopes(self):
         resources, receipt = b.desired(config())
@@ -181,15 +189,17 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(request["management_vnet_present"])
         peering = request["receipt_template"]["environments"]["dev01"]["peering"]
         deferred = [op["id"] for op in request["operations"] if op["action"] == "defer"]
-        self.assertEqual([peering["identity_assignment_id"]], deferred)
+        subnet_grant = self.session(request)["assignment_ids"]["private_endpoints_subnet"]
+        self.assertEqual([peering["identity_assignment_id"], subnet_grant], deferred)
         self.assertFalse(any(call[1] in deferred for call in self.azure.calls))  # not even read at plan time
+        self.assertNotIn(self.session_targets["private_endpoints_subnet"], [call[1] for call in self.azure.calls])
         others = [op["action"] for op in request["operations"] if op["id"] not in deferred]
         self.assertTrue(others and all(action in ("create", "lock") for action in others))  # everything else plans normally
         self.assertTrue(peering["identity_grant_deferred"])
         self.assertFalse(request["receipt_template"]["peering_grants"]["management_virtual_network"]["present_at_review"])
         receipt = b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
         self.assertFalse(any(call[0] == "PUT" and call[1] in deferred for call in self.azure.calls))
-        self.assertNotIn(deferred[0], self.azure.objects)
+        self.assertFalse([item for item in deferred if item in self.azure.objects])
         self.assertTrue(receipt["environments"]["dev01"]["peering"]["identity_grant_deferred"])
         self.assertIn(peering["foundation_apply_assignment_id"], self.azure.objects)
 
@@ -242,10 +252,11 @@ class BootstrapTests(unittest.TestCase):
         again = self.plan()
         self.assertFalse(again["management_vnet_present"])
         deferred = [op["id"] for op in again["operations"] if op["action"] == "defer"]
-        self.assertEqual([again["receipt_template"]["environments"]["dev01"]["peering"]["identity_assignment_id"]], deferred)
+        self.assertEqual([again["receipt_template"]["environments"]["dev01"]["peering"]["identity_assignment_id"],
+                          self.session(again)["assignment_ids"]["private_endpoints_subnet"]], deferred)
         self.assertTrue(all(op["action"] == "skip" for op in again["operations"] if op["id"] not in deferred))
 
-    def test_plan_after_vnet_appears_creates_exactly_the_identity_assignment(self):
+    def test_plan_after_vnet_appears_creates_exactly_the_deferred_assignments(self):
         del self.azure.objects[self.management_vnet]
         first = self.plan()
         b.execute_request(first, self.cfg, self.azure, b.digest(first), "LAB-TEST-1", True)
@@ -254,7 +265,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertTrue(request["management_vnet_present"])
         creates = [op["id"] for op in request["operations"] if op["action"] == "create"]
         identity = request["receipt_template"]["environments"]["dev01"]["peering"]["identity_assignment_id"]
-        self.assertEqual([identity], creates)
+        self.assertEqual([identity, self.session(request)["assignment_ids"]["private_endpoints_subnet"]], creates)
         self.assertFalse([op for op in request["operations"] if op["action"] == "defer"])
         b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
         self.assertFalse(b.make_request(self.cfg, self.azure, "LAB-TEST-1")["receipt_template"]["environments"]["dev01"]["peering"]["identity_grant_deferred"])
@@ -296,6 +307,275 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse([r["id"] for r in resources if r["id"].startswith(sub + "/providers/")])
         self.assertFalse([op["id"] for op in self.plan()["operations"] if op["id"].startswith(sub + "/providers/")])
 
+    # ---- session private endpoint grants ----
+
+    def test_session_roles_have_exact_actions_and_scopes(self):
+        resources, receipt = b.desired(config())
+        grants = receipt["session_grants"]
+        mgmt, boot = receipt["resource_groups"]["management"]["id"], receipt["resource_groups"]["bootstrap"]["id"]
+        by_id = {r["id"]: r for r in resources}
+        expected = {
+            "endpoints": ("idejon-lab-session-endpoints", [mgmt], [
+                "Microsoft.Network/privateEndpoints/read", "Microsoft.Network/privateEndpoints/write",
+                "Microsoft.Network/privateEndpoints/delete",
+                "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/read",
+                "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/write",
+                "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/delete",
+                "Microsoft.Network/networkInterfaces/read", "Microsoft.Resources/subscriptions/resourceGroups/read"]),
+            "link": ("idejon-lab-session-link", [mgmt, boot], [
+                "Microsoft.Network/virtualNetworks/subnets/read", "Microsoft.Network/virtualNetworks/subnets/join/action",
+                "Microsoft.Network/privateDnsZones/read", "Microsoft.Network/privateDnsZones/join/action",
+                "Microsoft.KeyVault/vaults/read", "Microsoft.KeyVault/vaults/PrivateEndpointConnectionsApproval/action",
+                "Microsoft.Storage/storageAccounts/read",
+                "Microsoft.Storage/storageAccounts/PrivateEndpointConnectionsApproval/action"]),
+        }
+        self.assertEqual(set(expected), set(grants["role_definitions"]))
+        for key, (name, scopes, actions) in expected.items():
+            role = grants["role_definitions"][key]
+            self.assertEqual(name, role["name"])
+            self.assertTrue(role["operation_id"].startswith(mgmt + "/providers/Microsoft.Authorization/roleDefinitions/"))
+            self.assertEqual("/subscriptions/" + self.cfg["azure"]["subscription_id"]
+                             + "/providers/Microsoft.Authorization/roleDefinitions/" + role["operation_id"].rsplit("/", 1)[1], role["id"])
+            props = by_id[role["operation_id"]]["body"]["properties"]
+            self.assertEqual("CustomRole", props["type"])
+            self.assertEqual(name, props["roleName"])
+            self.assertEqual([{"actions": actions, "notActions": [], "dataActions": [], "notDataActions": []}], props["permissions"])
+            self.assertEqual(scopes, props["assignableScopes"])
+            self.assertFalse([action for action in actions if "*" in action])
+        self.assertEqual(3, len({grants["role_definitions"]["endpoints"]["id"], grants["role_definitions"]["link"]["id"],
+                                 receipt["peering_grants"]["role_definition"]["id"]}))
+
+    def test_approval_action_exists_only_in_the_link_role(self):
+        resources, receipt = b.desired(config())
+        link = receipt["session_grants"]["role_definitions"]["link"]["operation_id"]
+        holders = [r["id"] for r in resources if "approval/action" in b.canonical(r["body"]).lower()]
+        self.assertEqual([link], holders)
+        endpoints = b.SESSION_ROLES["endpoints"]["actions"]
+        self.assertFalse([a for a in endpoints if "join" in a.lower() or "approval" in a.lower()])
+        # Neither session role reaches secrets, keys, blobs, role assignments or machines.
+        for spec in b.SESSION_ROLES.values():
+            self.assertFalse([a for a in spec["actions"] if any(word in a.lower() for word in (
+                "secrets", "listkeys", "blobservices", "authorization", "virtualmachines"))])
+
+    def test_session_assignments_have_exact_principal_role_and_scope(self):
+        resources, receipt = b.desired(config())
+        grants = receipt["session_grants"]
+        principal = grants["identity"]["principal_id"]
+        self.assertEqual({"$ref": grants["identity"]["id"] + "#properties.principalId"}, principal)
+        self.assertTrue(grants["identity"]["id"].endswith(
+            "/resourceGroups/rg-idejon-lab-bootstrap/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-idejon-lab-session"))
+        mine = [r for r in resources if "/roleAssignments/" in r["id"] and r["body"]["properties"]["principalId"] == principal]
+        self.assertEqual(sorted(grants["assignment_ids"].values()), sorted(r["id"] for r in mine))
+        self.assertEqual(6, len(mine))
+
+        def scope(item):
+            return item.split("/providers/Microsoft.Authorization/")[0]
+
+        by_id = {r["id"]: r for r in resources}
+        mgmt = receipt["resource_groups"]["management"]["id"]
+        want = {"management_resource_group": ("endpoints", mgmt),
+                "private_endpoints_subnet": ("link", self.session_targets["private_endpoints_subnet"]),
+                "vault_dns_zone": ("link", self.session_targets["vault_dns_zone"]),
+                "blob_dns_zone": ("link", self.session_targets["blob_dns_zone"]),
+                "vault": ("link", receipt["vault"]["id"]),
+                "environment_state_account": ("link", receipt["environments"]["dev01"]["state"]["storage_account_id"])}
+        self.assertEqual(set(want), set(grants["assignment_ids"]))
+        for key, (role, expected_scope) in want.items():
+            assignment = by_id[grants["assignment_ids"][key]]
+            self.assertEqual(expected_scope, scope(assignment["id"]))
+            self.assertEqual(grants["role_definitions"][role]["id"], assignment["body"]["properties"]["roleDefinitionId"])
+            self.assertEqual("ServicePrincipal", assignment["body"]["properties"]["principalType"])
+        # The link role is never assigned on a resource group, and nothing reaches the foundation state account.
+        groups = {mgmt, receipt["resource_groups"]["bootstrap"]["id"], receipt["environments"]["dev01"]["resource_group"]["id"]}
+        link = grants["role_definitions"]["link"]["id"]
+        self.assertFalse([r["id"] for r in mine if r["body"]["properties"]["roleDefinitionId"] == link and scope(r["id"]) in groups])
+        foundation_state = (receipt["resource_groups"]["bootstrap"]["id"] + "/providers/Microsoft.Storage/storageAccounts/"
+                            + receipt["backend"]["storage_account_name"])
+        self.assertNotEqual(foundation_state, receipt["environments"]["dev01"]["state"]["storage_account_id"])
+        self.assertFalse([r["id"] for r in mine if r["id"].startswith(foundation_state + "/")])
+        self.assertTrue(self.session_targets["private_endpoints_subnet"].endswith(
+            "/virtualNetworks/vnet-idejon-lab-management/subnets/snet-private-endpoints"))
+        self.assertTrue(self.session_targets["vault_dns_zone"].endswith("/privateDnsZones/privatelink.vaultcore.azure.net"))
+        self.assertTrue(self.session_targets["blob_dns_zone"].endswith("/privateDnsZones/privatelink.blob.core.windows.net"))
+
+    def test_session_identity_trusts_one_environment_and_leaves_existing_receipt_fields(self):
+        resources, receipt = b.desired(config())
+        identity = receipt["session_grants"]["identity"]["id"]
+        fic = next(r for r in resources if r["id"] == identity + "/federatedIdentityCredentials/github")["body"]["properties"]
+        self.assertEqual("repo:idejon-lab@123/platform-configs@456:environment:foundation-session", fic["subject"])
+        self.assertEqual(["api://AzureADTokenExchange"], fic["audiences"])
+        self.assertEqual("https://token.actions.githubusercontent.com", fic["issuer"])
+        self.assertEqual("foundation-session", receipt["session_grants"]["environment"])
+        # revoke.py compares these fields with a saved receipt, so they must not change.
+        self.assertEqual(set(b.IDENTITIES), set(receipt["identities"]))
+        self.assertNotIn("session", receipt["identities"])
+        self.assertNotIn("session_environment", receipt["github"])
+
+    def test_saved_receipt_from_before_the_session_change_still_passes_the_revoke_check(self):
+        receipt = self.apply_mock()
+        old = {key: value for key, value in receipt.items() if key != "session_grants"}
+        # The new source is merged but not yet applied: the session identity does not exist.
+        del self.azure.objects[receipt["session_grants"]["identity"]["id"]]
+        revoke.check_receipt(self.azure, self.cfg, old)
+        request = grant.make_request(self.azure, self.cfg, old, "LAB-GRANT", "a" * 32, True)
+        self.assertEqual("create", request["action"])
+
+    def test_session_writes_follow_identity_and_role_definitions(self):
+        request = self.plan()
+        receipt = b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        writes = [call[1] for call in self.azure.calls if call[0] == "PUT"]
+        grants = self.session(request)
+        first_grant = min(writes.index(item) for item in grants["assignment_ids"].values())
+        for earlier in [grants["identity"]["id"]] + [role["operation_id"] for role in grants["role_definitions"].values()]:
+            self.assertLess(writes.index(earlier), first_grant)
+        self.assertTrue(all(item in self.azure.objects for item in grants["assignment_ids"].values()))
+        # Each grant also follows the resource it is scoped on, when bootstrap itself creates that resource.
+        own_scopes = {"management_resource_group": request["receipt_template"]["resource_groups"]["management"]["id"],
+                      "vault": request["receipt_template"]["vault"]["id"],
+                      "environment_state_account": request["receipt_template"]["environments"]["dev01"]["state"]["storage_account_id"]}
+        for key, scope in own_scopes.items():
+            self.assertLess(writes.index(scope), writes.index(grants["assignment_ids"][key]))
+        resolved = receipt["session_grants"]
+        self.assertIsInstance(resolved["identity"]["client_id"], str)
+        self.assertEqual(resolved["identity"]["principal_id"],
+                         self.azure.objects[grants["assignment_ids"]["vault"]]["properties"]["principalId"])
+        self.assertFalse([t for t in resolved["foundation_targets"].values() if t["grant_deferred"] or not t["present_at_review"]])
+
+    def test_absent_dns_zone_defers_only_its_own_grant(self):
+        del self.azure.objects[self.session_targets["blob_dns_zone"]]
+        request = self.plan()
+        grants = self.session(request)
+        self.assertEqual({"private_endpoints_subnet": True, "vault_dns_zone": True, "blob_dns_zone": False},
+                         request["session_targets_present"])
+        deferred = [op["id"] for op in request["operations"] if op["action"] == "defer"]
+        self.assertEqual([grants["assignment_ids"]["blob_dns_zone"]], deferred)
+        self.assertFalse(any(call[1] in deferred for call in self.azure.calls))  # not even read at plan time
+        self.assertTrue(grants["foundation_targets"]["blob_dns_zone"]["grant_deferred"])
+        self.assertFalse(grants["foundation_targets"]["blob_dns_zone"]["present_at_review"])
+        self.assertFalse(grants["foundation_targets"]["vault_dns_zone"]["grant_deferred"])
+        receipt = b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertNotIn(deferred[0], self.azure.objects)
+        self.assertIn(grants["assignment_ids"]["vault_dns_zone"], self.azure.objects)
+        self.assertTrue(receipt["session_grants"]["foundation_targets"]["blob_dns_zone"]["grant_deferred"])
+        # Once the foundation creates the zone, the next plan creates exactly that grant.
+        self.azure.objects[self.session_targets["blob_dns_zone"]] = {"name": "zone"}
+        again = self.plan()
+        self.assertEqual(deferred, [op["id"] for op in again["operations"] if op["action"] == "create"])
+        self.assertFalse([op for op in again["operations"] if op["action"] == "defer"])
+
+    def test_absent_subnet_under_present_vnet_defers_only_the_subnet_grant(self):
+        del self.azure.objects[self.session_targets["private_endpoints_subnet"]]
+        request = self.plan()
+        self.assertTrue(request["management_vnet_present"])
+        deferred = [op["id"] for op in request["operations"] if op["action"] == "defer"]
+        self.assertEqual([self.session(request)["assignment_ids"]["private_endpoints_subnet"]], deferred)
+        peering = request["receipt_template"]["environments"]["dev01"]["peering"]
+        self.assertEqual("create", next(op["action"] for op in request["operations"] if op["id"] == peering["identity_assignment_id"]))
+
+    def test_forged_session_defer_create_and_flags_are_refused(self):
+        request = self.plan()
+        zone_grant = self.session(request)["assignment_ids"]["vault_dns_zone"]
+        forged = copy.deepcopy(request)
+        next(op for op in forged["operations"] if op["id"] == zone_grant)["action"] = "defer"  # zone present
+        with self.assertRaisesRegex(b.Refused, "Invalid action"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+        forged = copy.deepcopy(request)
+        next(op for op in forged["operations"] if op["id"] == self.session(request)["assignment_ids"]["vault"])["action"] = "defer"
+        with self.assertRaisesRegex(b.Refused, "Invalid action"):  # the vault is bootstrap's own; never deferrable
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+        forged = copy.deepcopy(request)
+        forged["session_targets_present"]["vault_dns_zone"] = False  # flag and receipt must agree
+        with self.assertRaisesRegex(b.Refused, "deviates"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+        del self.azure.objects[self.session_targets["vault_dns_zone"]]
+        absent = self.plan()
+        forged = copy.deepcopy(absent)
+        next(op for op in forged["operations"] if op["id"] == zone_grant)["action"] = "create"  # zone absent
+        with self.assertRaisesRegex(b.Refused, "Invalid action"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+
+    def test_missing_or_malformed_session_flags_are_refused(self):
+        request = self.plan()
+        good = request["session_targets_present"]
+        for value in ("missing", True, {}, {**good, "vault_dns_zone": "yes"}, {**good, "vault_dns_zone": 1},
+                      {**good, "extra": True}, {key: good[key] for key in list(good)[:2]}):
+            forged = copy.deepcopy(request)
+            if value == "missing":
+                del forged["session_targets_present"]
+            else:
+                forged["session_targets_present"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(b.Refused, "one boolean per target"):
+                b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+
+    def test_subnet_cannot_be_recorded_present_under_an_absent_vnet(self):
+        del self.azure.objects[self.management_vnet]
+        request = self.plan()
+        self.assertFalse(request["session_targets_present"]["private_endpoints_subnet"])
+        forged = copy.deepcopy(request)
+        forged["session_targets_present"]["private_endpoints_subnet"] = True
+        with self.assertRaisesRegex(b.Refused, "absent management VNet"):
+            b.verify_request(forged, self.cfg, b.digest(forged), "LAB-TEST-1")
+
+    def test_session_target_changing_after_review_refuses_execution_without_writes(self):
+        zone = self.session_targets["vault_dns_zone"]
+        request = self.plan()
+        del self.azure.objects[zone]
+        self.azure.calls.clear()
+        with self.assertRaisesRegex(b.Refused, "session grant target appeared or disappeared"):
+            b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertFalse(any(call[0] != "GET" for call in self.azure.calls))
+        request = self.plan()  # reviewed while the zone is absent
+        self.azure.objects[zone] = {"name": "zone"}
+        self.azure.calls.clear()
+        with self.assertRaisesRegex(b.Refused, "session grant target appeared or disappeared"):
+            b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertFalse(any(call[0] != "GET" for call in self.azure.calls))
+
+    def test_subnet_appearing_after_review_refuses_execution_without_writes(self):
+        subnet = self.session_targets["private_endpoints_subnet"]
+        del self.azure.objects[subnet]
+        request = self.plan()  # VNet present, subnet absent
+        self.azure.objects[subnet] = {"name": "subnet"}
+        self.azure.calls.clear()
+        with self.assertRaisesRegex(b.Refused, "session grant target appeared or disappeared"):
+            b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        self.assertFalse(any(call[0] != "GET" for call in self.azure.calls))
+
+    def test_absent_vnet_with_zones_present_executes_and_grants_only_the_zones(self):
+        del self.azure.objects[self.management_vnet]
+        request = self.plan()
+        self.assertEqual({"private_endpoints_subnet": False, "vault_dns_zone": True, "blob_dns_zone": True},
+                         request["session_targets_present"])
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        grants = self.session(request)["assignment_ids"]
+        self.assertNotIn(grants["private_endpoints_subnet"], self.azure.objects)
+        self.assertIn(grants["vault_dns_zone"], self.azure.objects)
+        self.assertIn(grants["blob_dns_zone"], self.azure.objects)
+        self.assertNotIn(self.session_targets["private_endpoints_subnet"], [call[1] for call in self.azure.calls])
+
+    def test_drifted_session_role_definition_is_refused(self):
+        request = self.plan()
+        role_op = self.session(request)["role_definitions"]["link"]["operation_id"]
+        drifted = copy.deepcopy(next(op["body"] for op in request["operations"] if op["id"] == role_op))
+        drifted["properties"]["permissions"][0]["actions"].append("Microsoft.KeyVault/vaults/write")
+        self.azure.objects[role_op] = drifted
+        with self.assertRaisesRegex(b.Refused, "drift"):
+            self.plan()
+
+    def test_existing_installation_plans_exactly_the_ten_session_creates(self):
+        # Everything before the session change is already applied; the session objects are not.
+        request = self.plan()
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        grants = self.session(request)
+        new = ([grants["identity"]["id"], grants["identity"]["id"] + "/federatedIdentityCredentials/github"]
+               + [role["operation_id"] for role in grants["role_definitions"].values()] + list(grants["assignment_ids"].values()))
+        self.assertEqual(10, len(set(new)))
+        for item in new:
+            del self.azure.objects[item]
+        again = self.plan()
+        self.assertEqual(sorted(new), sorted(op["id"] for op in again["operations"] if op["action"] == "create"))
+        self.assertTrue(all(op["action"] in ("create", "skip") for op in again["operations"]))
+
     def plan(self):
         return b.make_request(self.cfg, self.azure, "LAB-TEST-1")
 
@@ -312,8 +592,9 @@ class BootstrapTests(unittest.TestCase):
         request = self.plan()
         self.assertTrue(all(call[0] == "GET" for call in self.azure.calls))
         fics = [op for op in request["operations"] if "/federatedIdentityCredentials/" in op["id"]]
-        self.assertEqual(5, len(fics))
+        self.assertEqual(6, len(fics))
         subjects = {op["body"]["properties"]["subject"] for op in fics}
+        self.assertIn("repo:idejon-lab@123/platform-configs@456:environment:foundation-session", subjects)
         self.assertIn("repo:idejon-lab@123/platform-configs@456:environment:foundation-approve", subjects)
         self.assertIn("repo:idejon-lab@123/platform-configs@456:environment:foundation-apply", subjects)
         self.assertIn("repo:idejon-lab/platform-execution:ref:refs/heads/main", subjects)

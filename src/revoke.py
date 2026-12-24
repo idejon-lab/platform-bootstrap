@@ -24,8 +24,10 @@ def source_digest():
 
 def check_receipt(transport, config, receipt):
     _, template = b.desired(config)
-    expected = b.resolve(template, transport)
-    for field in ("tenant_id", "subscription_id", "resource_groups", "backend", "artifact_storage", "identities", "vault", "github"):
+    fields = ("tenant_id", "subscription_id", "resource_groups", "backend", "artifact_storage", "identities", "vault", "github")
+    # Resolve only what is compared. An identity added to the template by a later change may not be deployed yet.
+    expected = b.resolve({field: template[field] for field in fields}, transport)
+    for field in fields:
         if receipt.get(field) != expected[field]:
             raise b.Refused("Receipt doesn't match the current reviewed target: " + field)
     if not receipt.get("replay_protection_verified"):
