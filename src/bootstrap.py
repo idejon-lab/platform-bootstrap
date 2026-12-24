@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # BLAST RADIUS: subscription
 # Scope: Explicit subscription, the bootstrap, management and environment resource groups, owned storage/vault/UAMIs
-# and scoped RBAC only; it also writes one custom role definition (the peering role). No tenant writes.
+# and scoped RBAC only; it also writes three custom role definitions (the peering role and the two
+# session-endpoint roles). No tenant writes.
 # TICKET: A real administrator change reference is mandatory in each saved request and execution.
 """Reviewable Azure administrator bootstrap. Default mode performs GETs only.
 
@@ -36,7 +37,7 @@ ROLES = {
     "secret_user": "4633458b-17de-408a-b874-0445c86b69e6",
 }
 VERSIONS = {"rg": "2022-09-01", "storage": "2023-05-01", "identity": "2023-01-31",
-            "vault": "2023-07-01", "rbac": "2022-04-01", "network": "2023-05-01"}
+            "vault": "2023-07-01", "rbac": "2022-04-01", "network": "2023-05-01", "private_dns": "2020-06-01"}
 IDENTITIES = ("foundation_plan", "foundation_apply", "approval_writer", "private_executor", "enrollment")
 ENVIRONMENTS = ("dev01",)
 # Created by the foundation pipeline, never by bootstrap. Its absence refuses planning.
@@ -45,6 +46,36 @@ PEER_ACTION = "Microsoft.Network/virtualNetworks/peer/action"
 PEER_ROLE_NAME = "idejon-lab-vnet-remote-peer"
 PEER_ROLE_DESCRIPTION = ("Lets the holder name a virtual network as the remote side of a peering only. "
                          "Grants no read, write or other network action.")
+# Session private endpoints: one identity creates and removes them, and Azure approves each connection
+# at creation because the identity holds the approval action on that one target.
+SESSION_ENVIRONMENT = "foundation-session"
+# Created by the foundation pipeline, like the management VNet. A grant on an absent one is deferred.
+SESSION_SUBNET = "snet-private-endpoints"
+SESSION_ZONES = {"vault_dns_zone": "privatelink.vaultcore.azure.net", "blob_dns_zone": "privatelink.blob.core.windows.net"}
+SESSION_ROLES = {
+    # Assigned on the management resource group.
+    "endpoints": {
+        "name": "idejon-lab-session-endpoints",
+        "description": ("Create, read and delete private endpoints and their DNS zone groups. "
+                        "Grants no subnet join, no DNS zone join and no connection approval."),
+        "actions": ["Microsoft.Network/privateEndpoints/read", "Microsoft.Network/privateEndpoints/write",
+                    "Microsoft.Network/privateEndpoints/delete",
+                    "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/read",
+                    "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/write",
+                    "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/delete",
+                    "Microsoft.Network/networkInterfaces/read",
+                    "Microsoft.Resources/subscriptions/resourceGroups/read"]},
+    # Assigned on single resources only: one subnet, two DNS zones, the vault and the environment state account.
+    "link": {
+        "name": "idejon-lab-session-link",
+        "description": ("Read and join one subnet or private DNS zone; read one vault or storage account and approve "
+                        "private endpoint connections on it. Grants no data access. Assign on single resources only."),
+        "actions": ["Microsoft.Network/virtualNetworks/subnets/read", "Microsoft.Network/virtualNetworks/subnets/join/action",
+                    "Microsoft.Network/privateDnsZones/read", "Microsoft.Network/privateDnsZones/join/action",
+                    "Microsoft.KeyVault/vaults/read", "Microsoft.KeyVault/vaults/PrivateEndpointConnectionsApproval/action",
+                    "Microsoft.Storage/storageAccounts/read",
+                    "Microsoft.Storage/storageAccounts/PrivateEndpointConnectionsApproval/action"]},
+}
 
 
 class Refused(RuntimeError):
@@ -406,6 +437,39 @@ def desired(config):
         apply_grant = grant_peer("foundation_apply-" + env, record["resource_group"]["id"],
                                  identities["foundation_apply"]["principal_id"])
         record["peering"] = {"identity_assignment_id": identity_grant, "foundation_apply_assignment_id": apply_grant}
+    # Session private endpoints. The identity is kept out of `identities` so existing receipts stay valid.
+    # It trusts one reviewer-free environment of the foundation repository, whose `main` is protected.
+    session_identity = rg + f"/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-{project}-session"
+    add(session_identity, "identity", {"location": region, "tags": tags}, True)
+    session_principal = {"$ref": session_identity + "#properties.principalId"}
+    add(session_identity + "/federatedIdentityCredentials/github", "identity", {"properties": {
+        "issuer": "https://token.actions.githubusercontent.com", "subject": foundation + ":environment:" + SESSION_ENVIRONMENT,
+        "audiences": ["api://AzureADTokenExchange"]}})
+    session_roles = {}
+    for key, spec in SESSION_ROLES.items():
+        guid = str(uuid.uuid5(uuid.NAMESPACE_URL, project + ":role:" + spec["name"]))
+        # As with the peering role: written at the first assignable scope, referenced by the subscription-form ID.
+        operation = mgmt + "/providers/Microsoft.Authorization/roleDefinitions/" + guid
+        add(operation, "rbac", {"properties": {"roleName": spec["name"], "description": spec["description"],
+            "type": "CustomRole", "permissions": [{"actions": list(spec["actions"]), "notActions": [],
+                                                   "dataActions": [], "notDataActions": []}],
+            # The link role is also assigned on the vault and the state account, which are in the bootstrap group.
+            "assignableScopes": [mgmt] if key == "endpoints" else [mgmt, rg]}})
+        session_roles[key] = {"name": spec["name"], "operation_id": operation,
+                              "id": sub + "/providers/Microsoft.Authorization/roleDefinitions/" + guid}
+
+    def grant_session(role_key, scope):
+        name = str(uuid.uuid5(uuid.NAMESPACE_URL, project + ":session:" + scope + ":" + SESSION_ROLES[role_key]["name"]))
+        return add(scope + "/providers/Microsoft.Authorization/roleAssignments/" + name, "rbac", {"properties": {
+            "roleDefinitionId": session_roles[role_key]["id"], "principalId": session_principal,
+            "principalType": "ServicePrincipal"}})
+
+    foundation_targets = {"private_endpoints_subnet": {"name": SESSION_SUBNET, "id": management_vnet + "/subnets/" + SESSION_SUBNET},
+        **{key: {"name": name, "id": mgmt + "/providers/Microsoft.Network/privateDnsZones/" + name}
+           for key, name in SESSION_ZONES.items()}}
+    session_assignments = {"management_resource_group": grant_session("endpoints", mgmt),
+        **{key: grant_session("link", target["id"]) for key, target in foundation_targets.items()},
+        "vault": grant_session("link", vault), "environment_state_account": grant_session("link", env_storage)}
     add(env_storage + "/managementPolicies/default", "storage", {"properties": {"policy": {"rules": [{
         "enabled": True, "name": "expire-private-plans", "type": "Lifecycle", "definition": {
             "filters": {"blobTypes": ["blockBlob"], "prefixMatch": [f"{env}-plans/" for env in ENVIRONMENTS]},
@@ -422,6 +486,11 @@ def desired(config):
         "identities": identities, "environments": environments,
         "peering_grants": {"role_definition": {"name": PEER_ROLE_NAME, "id": peer_role, "operation_id": peer_role_operation},
                            "management_virtual_network": {"name": MANAGEMENT_VNET, "id": management_vnet}},
+        "session_grants": {"environment": SESSION_ENVIRONMENT,
+            "identity": {"id": session_identity, "client_id": {"$ref": session_identity + "#properties.clientId"},
+                         "principal_id": session_principal},
+            "role_definitions": session_roles, "foundation_targets": foundation_targets,
+            "assignment_ids": session_assignments},
         "vault": {"id": vault, "name": vault_name, "uri": f"https://{vault_name}.vault.azure.net/",
             "arc_secret_name": secret_name, "enrollment_secret_assignment_id": enrollment_secret_assignment},
         "github": {**{x: gh[x] for x in ("owner", "foundation_repository", "approval_repository", "runner_execution_repository", "default_branch")},
@@ -504,15 +573,59 @@ def set_vnet_state(receipt, present):
     return receipt
 
 
+def session_targets(receipt):
+    return receipt["session_grants"]["foundation_targets"]
+
+
+def read_presence(transport, receipt):
+    """Which foundation-created grant targets exist now. Nothing is read under an absent VNet."""
+    vnet = management_vnet_id(receipt)
+    vnet_present = transport.request("GET", vnet, VERSIONS["network"]) is not None
+    session_present = {}
+    for key, target in session_targets(receipt).items():
+        under_vnet = target["id"].startswith(vnet + "/")
+        session_present[key] = (vnet_present or not under_vnet) and transport.request(
+            "GET", target["id"], VERSIONS["network" if under_vnet else "private_dns"]) is not None
+    return vnet_present, session_present
+
+
+def set_review_state(receipt, vnet_present, session_present):
+    """Record the review-time state of every foundation-created target. An absent one defers only its own grants."""
+    set_vnet_state(receipt, vnet_present)
+    targets = session_targets(receipt)
+    if (not isinstance(session_present, dict) or set(session_present) != set(targets)
+            or not all(isinstance(value, bool) for value in session_present.values())):
+        raise Refused("Session grant target state must be recorded as one boolean per target")
+    vnet = management_vnet_id(receipt)
+    for key, target in targets.items():
+        if session_present[key] and not vnet_present and target["id"].startswith(vnet + "/"):
+            raise Refused("A session grant target cannot be present under an absent management VNet")
+        target["present_at_review"] = session_present[key]
+        # The grant is calculated (its ID is fixed) but NOT written while the target is absent.
+        target["grant_deferred"] = not session_present[key]
+    return receipt
+
+
+def absent_scopes(receipt, vnet_present, session_present):
+    """Foundation-created scopes that did not exist at review. No operation under one is read or written."""
+    scopes = [] if vnet_present else [management_vnet_id(receipt)]
+    return scopes + [target["id"] for key, target in session_targets(receipt).items() if not session_present[key]]
+
+
+def under(resource_id, scopes):
+    return any(resource_id.startswith(scope + "/") for scope in scopes)
+
+
 def make_request(config, transport, ticket):
     ticket = valid_ticket(ticket)
     account_matches(transport, config)
     resources, receipt = desired(config)
-    # The foundation creates the management VNet, and on a fresh install it runs after bootstrap.
-    # So a missing VNet defers only operations scoped under it; everything else plans normally.
-    vnet = management_vnet_id(receipt)
-    present = transport.request("GET", vnet, VERSIONS["network"]) is not None
-    set_vnet_state(receipt, present)
+    # The foundation creates the management VNet, its subnets and the private DNS zones, and on a fresh
+    # install it runs after bootstrap. So a missing one defers only operations scoped under it;
+    # everything else plans normally.
+    present, session_present = read_presence(transport, receipt)
+    set_review_state(receipt, present, session_present)
+    absent = absent_scopes(receipt, present, session_present)
     operations = []
     for resource in resources:
         if resource["method"] == "POST":
@@ -520,7 +633,7 @@ def make_request(config, transport, ticket):
             state = (actual or {}).get("properties", {}).get("state")
             operations.append({**resource, "action": "skip" if state == "Locked" else "lock", "observed_state": state})
             continue
-        if resource["id"].startswith(vnet + "/") and not present:
+        if under(resource["id"], absent):
             # Nothing is read under an absent parent: ARM's answer there is not reliably NotFound-shaped.
             # The fixed observed value is digest(None), and execution never reads or writes this operation.
             operations.append({**resource, "action": "defer", "observed_sha256": digest(None)})
@@ -538,7 +651,7 @@ def make_request(config, transport, ticket):
         "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat(),
         "manifest_sha256": digest(config), "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "tenant_id": config["azure"]["workforce_tenant_id"], "subscription_id": config["azure"]["subscription_id"],
-        "management_vnet_present": present,
+        "management_vnet_present": present, "session_targets_present": session_present,
         "operations": operations, "receipt_template": receipt}
 
 
@@ -557,20 +670,18 @@ def verify_request(request, config, confirmation, ticket):
     except (KeyError, ValueError, TypeError):
         raise Refused("Reviewed request expired or has invalid expiry") from None
     resources, receipt = desired(config)
-    set_vnet_state(receipt, request.get("management_vnet_present"))
+    set_review_state(receipt, request.get("management_vnet_present"), request.get("session_targets_present"))
     if request.get("receipt_template") != receipt or len(request.get("operations", [])) != len(resources):
         raise Refused("Request deviates from allowed bootstrap specification")
-    present = request["management_vnet_present"]
-    vnet = management_vnet_id(receipt)
+    absent = absent_scopes(receipt, request["management_vnet_present"], request["session_targets_present"])
     for operation, resource in zip(request["operations"], resources):
         if any(operation.get(k) != v for k, v in resource.items()):
             raise Refused("Arbitrary operation rejected")
-        under_vnet = resource["id"].startswith(vnet + "/")
         if resource["method"] == "POST":
             allowed = ("skip", "lock")
-        elif under_vnet:
-            # Only the VNet-scoped operations may defer, and only while the VNet is absent.
-            allowed = ("skip", "create") if present else ("defer",)
+        elif under(resource["id"], absent):
+            # Only operations under a foundation-created scope may defer, and only while that scope is absent.
+            allowed = ("defer",)
         else:
             allowed = ("skip", "create")
         if operation.get("action") not in allowed:
@@ -595,10 +706,13 @@ def execute_request(request, config, transport, confirmation, ticket, allow_immu
     account_matches(transport, config, administrator=True)
     if not allow_immutable_lock and any(op["action"] == "lock" for op in request["operations"]):
         raise Refused("Locked retention is irreversible for existing blobs; explicit --allow-immutable-lock required")
-    # The VNet's presence decides which operations were reviewed; if it changed, the plan is stale.
-    vnet_now = transport.request("GET", management_vnet_id(request["receipt_template"]), VERSIONS["network"]) is not None
+    # The presence of each foundation-created target decides which operations were reviewed; if one
+    # changed, the plan is stale.
+    vnet_now, session_now = read_presence(transport, request["receipt_template"])
     if vnet_now != request["management_vnet_present"]:
         raise Refused("Management virtual network appeared or disappeared since review; re-plan")
+    if session_now != request["session_targets_present"]:
+        raise Refused("A session grant target appeared or disappeared since review; re-plan")
     # Validate EVERY snapshot before the first write so drift doesn't produce a
     # partially applied new request. Creation is additionally conditional.
     for op in request["operations"]:
@@ -607,7 +721,7 @@ def execute_request(request, config, transport, confirmation, ticket, allow_immu
             if (actual or {}).get("properties", {}).get("state") != op["observed_state"]:
                 raise Refused("Immutability policy changed since review; re-plan")
         elif op["action"] == "defer":
-            continue  # never read under the absent VNet; the VNet state check above guards it
+            continue  # never read under an absent target; the presence checks above guard it
         else:
             actual = transport.request("GET", op["id"], op["api_version"])
             if digest(observed_shape(op, actual)) != op["observed_sha256"]:
@@ -733,6 +847,7 @@ def main(argv=None):
             summary = {"mode": "read-only", "request_sha256": digest(request), "operation_counts": {
                 action: sum(op["action"] == action for op in request["operations"]) for action in ("create", "skip", "lock", "defer")},
                 "management_vnet_present": request["management_vnet_present"],
+                "session_targets_present": request["session_targets_present"],
                 "request_saved": bool(args.request), "runner_activation_authorized": False}
             print(json.dumps(summary, indent=2))
         return 0
