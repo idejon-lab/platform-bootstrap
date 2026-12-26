@@ -44,7 +44,7 @@ Changing any source byte, input, target, role, ticket or proposed operation inva
 | Enrollment UAMI | Initially nonsecret artifact Reader only; separately reviewed post-seed fixed ARC secret grant, then mandatory removal before runners |
 | ARC vault | RBAC model, purge protection, soft delete, public network disabled from creation, default deny/no bypass, empty IP rules |
 
-Named objects carry an ownership hash derived from project and subscription. Storage/vault names are deterministic unless a storage name is explicitly supplied. Child resources are accepted only after their owned parents and their exact expected configuration match. Vault public network access is disabled from creation: there is no public seeding window. Its private endpoint is created outside this tool. Management-RG Contributor does not imply approval authority at the vault: a connection is approved by an administrator. The session identity holds the approval action on the vault so that connections it creates are expected to be approved at creation; that has not been exercised live (see Session endpoint grants).
+Named objects carry an ownership hash derived from project and subscription. Storage/vault names are deterministic unless a storage name is explicitly supplied. Child resources are accepted only after their owned parents and their exact expected configuration match. Vault public network access is disabled from creation: there is no public seeding window. Its private endpoint is created outside this tool. Management-RG Contributor does not imply approval authority at the vault: a connection is approved by an administrator. The session identity holds the approval action on the vault so that connections it creates are approved at creation; that worked for both endpoints on 26 December 2026 (see Session endpoint grants).
 
 Public GitHub OIDC subjects use fixed environments `foundation-plan`, `foundation-apply`, `foundation-approve` and `foundation-session`. Private executor subject is the fixed `platform-execution` repository `main` ref; it has no production apply rights. Each federation audience is exactly `api://AzureADTokenExchange`, issuer exactly `https://token.actions.githubusercontent.com`, with no subject wildcards. Workflows must independently verify reviewer and branch policies. Public fork PR jobs never request these identities.
 
@@ -80,12 +80,13 @@ because an assignment PUT ran before the definition replicated, re-plan and exec
 
 ## Session endpoint grants
 
-**Applied to the lab installation on 23 December 2026 and read back; the identity has not been used yet.**
+**Applied to the lab installation on 23 December 2026 and read back; the identity created both endpoints on 26 December 2026.**
 Azure accepted both role definitions and all six assignments as written, and the identity holds exactly those
-six. The lab's private endpoints are to be created per working
-session and removed nightly by one identity, `id-idejon-lab-session`, with no approval step. Microsoft documents
+six. The lab's private endpoints are created per working
+session and removed afterwards by one identity, `id-idejon-lab-session`, with no approval step. Microsoft documents
 that a private endpoint connection is approved at creation when the creator holds the target's
-`PrivateEndpointConnectionsApproval/action`; this installation has not exercised that yet. The identity trusts only
+`PrivateEndpointConnectionsApproval/action`; in this installation both connections (state account and vault) were
+approved that way on 26 December 2026. The identity trusts only
 `repo:<owner>/<foundation repository>:environment:foundation-session` (immutable IDs included, as for the other
 environments). That environment must allow `main` only; it is meant to run with no reviewer, so a scheduled
 removal can run unattended. Bootstrap does not create or check the GitHub environment.
@@ -128,7 +129,7 @@ group needs an action beyond those listed. A refused create names the missing ac
 
 The dedicated organization-owned GitHub App is installed **only** on private `idejon-lab/platform-execution`; ARC uses that repository's `githubConfigUrl`. The app needs repository Administration: write and Metadata: read for repository-scoped ARC. Organization ownership does not imply organization-wide runner access. The app key never appears in this repository, Terraform variables/state or bootstrap outputs.
 
-Initial bootstrap grants **no secret-read access**. First deploy the foundation with K3s only and `runner_bootstrap = null`. The operator establishes WireGuard recovery, manually approves the vault private endpoint connection and verifies private DNS/routing. Through that private path, an administrator seeds fixed vault secret `arc-github-app` with JSON keys `github_app_id`, `github_app_installation_id`, `github_app_private_key`, `registry_username` and `registry_token` (a classic read-only `read:packages` GitHub token so the cluster can pull the private runner image; enrollment keeps it out of the ARC secret). This source does not create the key, seed the secret or grant the administrator permission to read it.
+Initial bootstrap grants **no secret-read access**. First deploy the foundation with K3s only and `runner_bootstrap = null`. The operator establishes WireGuard recovery, makes sure the vault private endpoint exists and is approved, and verifies private DNS/routing. (At the first installation the endpoint was part of the foundation and the administrator approved its connection by hand. Since 24 December 2026 the session `up-vault` run in `platform-configs` creates it with automatic approval; a first installation by that route has not been done.) Through that private path, an administrator seeds fixed vault secret `arc-github-app` with JSON keys `github_app_id`, `github_app_installation_id`, `github_app_private_key`, `registry_username` and `registry_token` (a classic read-only `read:packages` GitHub token so the cluster can pull the private runner image; enrollment keeps it out of the ARC secret). This source does not create the key, seed the secret or grant the administrator permission to read it.
 
 Then `src/grant.py` creates a separately reviewed request only after explicit administrator seed-complete confirmation and the exact 32-hex version. Both planning and execution require the live vault's `publicNetworkAccess` to be `Disabled`. It never calls a secret-value API or widens the grant to the vault. Its short-lived request binds that version, target, UAMI, narrow role assignment, source and bootstrap receipt; the grant receipt carries the approved version for enrollment configuration. A second reviewed Terraform update enables the enrollment extension at zero runners. Secret-scoped RBAC applies to all versions of that named secret, so the enrollment service must independently fetch only the pinned version.
 
