@@ -40,7 +40,7 @@ Changing any source byte, input, target, role, ticket or proposed operation inva
 | `foundation_apply` UAMI | Contributor on management RG and the peering role on each environment RG (below), backend/plan access, read approvals/write claims, Managed Identity Operator on enrollment UAMI only |
 | `approval_writer` UAMI | Read plans/storage policy metadata, write approval receipts; no infrastructure Contributor |
 | `private_executor` UAMI | Read plan/approval/proof content and storage policy metadata; write consumption claims; **no environment deployment rights yet** |
-| Session UAMI (`id-idejon-lab-session`) | Two custom roles (below): private endpoints in the management RG; join on one subnet and two private DNS zones; connection approval on the vault and the environment state account. No data access, no Contributor |
+| Session UAMI (`id-idejon-lab-session`) | Two custom roles (below): private endpoints in the management RG; join on one subnet and two private DNS zones; connection approval on the vault and the environment state account. No data access, no Contributor. Merged source adds a third role and three more zones for Foundry (below); those are not applied |
 | Enrollment UAMI | Initially nonsecret artifact Reader only; separately reviewed post-seed fixed ARC secret grant, then mandatory removal before runners |
 | ARC vault | RBAC model, purge protection, soft delete, public network disabled from creation, default deny/no bypass, empty IP rules |
 
@@ -91,12 +91,13 @@ approved that way on 26 December 2026. The identity trusts only
 environments). That environment must allow `main` only; it is meant to run with no reviewer, so a scheduled
 removal can run unattended. Bootstrap does not create or check the GitHub environment.
 
-Two custom roles, each written at the management resource group scope and referenced by its subscription-form ID:
+Two custom roles, each written at the management resource group scope and referenced by its subscription-form ID
+(a third, for Foundry, is described in the next section):
 
 | Role | Actions | Assignable scopes | Assigned on |
 |---|---|---|---|
 | `idejon-lab-session-endpoints` | Private endpoint read, write, delete; private DNS zone group read, write, delete; network interface read; resource group read | Management RG | Management RG |
-| `idejon-lab-session-link` | Subnet read and join; private DNS zone read and join; vault read and connection approval; storage account read and connection approval | Management RG, bootstrap RG | `snet-private-endpoints`; `privatelink.vaultcore.azure.net`; `privatelink.blob.core.windows.net`; the vault; the environment state account |
+| `idejon-lab-session-link` | Subnet read and join; private DNS zone read and join; vault read and connection approval; storage account read and connection approval | Management RG, bootstrap RG | `snet-private-endpoints`; `privatelink.vaultcore.azure.net`; `privatelink.blob.core.windows.net`; the vault; the environment state account (and the three Foundry zones below, not applied) |
 
 The link role is never assigned on a resource group, so the identity cannot place an endpoint in another subnet,
 join another zone, or approve on another resource, including the foundation state account. Its assignable
@@ -109,7 +110,7 @@ What the approval grant changes: the session identity can approve **any** pendin
 environment state account, not only the lab's own. It gives no data access; secrets and blobs still need their
 own roles. Consumers should list the connections on both targets and refuse to continue if one is foreign.
 
-The subnet and the two DNS zones are created by the foundation, like the management VNet. If one is absent the
+The subnet and the DNS zones are created by the foundation, like the management VNet. If one is absent the
 plan marks only its own assignment `defer`: nothing under it is read or written, the receipt sets
 `grant_deferred` to `true` for that target, and every other operation plans normally. A subnet under an absent
 VNet is recorded absent without being read. Execution refuses if any target's presence changed since review.
@@ -118,12 +119,72 @@ A deferred grant is not a grant: plan again after the foundation creates the tar
 
 The identity is recorded under `session_grants`, not `identities`, so receipts saved before this change still
 pass the receipt check in `revoke.py` and `grant.py`. That check now resolves only the fields it compares, so it
-also passes between merging this source and applying it, while the session identity does not exist. On an installation that already has everything else, the plan shows ten
-creates: the identity, its federated credential, two role definitions and six assignments.
+also passes between merging this source and applying it, while the session identity does not exist. On an installation that already had everything else, the plan showed ten
+creates: the identity, its federated credential, two role definitions and six assignments. The Foundry grants
+below add to that.
 
 Not verified live: whether Key Vault and Storage accept the approval action alone at endpoint creation (Microsoft
 notes some services check `privateEndpointConnections/write`), and whether creating an endpoint with a DNS zone
 group needs an action beyond those listed. A refused create names the missing action.
+
+## Foundry grants
+
+**Merged source only: not applied to the lab installation, and nothing here has run against Azure.**
+
+The environment pipeline is to create a Foundry resource (`Microsoft.CognitiveServices/accounts`, kind
+`AIServices`) in each environment resource group, with public network access and key sign-in disabled. The
+session identity creates its private endpoint per working session, as for the vault and the state account.
+Bootstrap adds four things and creates no Foundry resource:
+
+| Addition | What | Scope |
+|---|---|---|
+| Role `idejon-lab-session-foundry` | Account read, private endpoint connection read, connection approval. No write, delete, key or data action | Assignable in the environment resource groups only; written at the first of them |
+| Its assignment | To the session identity | Each environment resource group |
+| Three more `idejon-lab-session-link` assignments | Zone read and join | `privatelink.cognitiveservices.azure.com`, `privatelink.openai.azure.com`, `privatelink.services.ai.azure.com` |
+| Built-in `Foundry User`, optional | To each user in `azure.developer_object_ids` | Each environment resource group |
+
+It is a separate role because an applied role definition is never changed: this tool refuses a definition
+that differs from the reviewed one. The tests pin the two earlier definitions by digest, and pin every resource
+the previous source planned (IDs, bodies and order) by one digest taken from that source.
+
+As with the peering role, a second environment changes this role's assignable scopes, which the tool refuses as
+drift on an existing definition. Adding an environment needs a separately reviewed change; it is not a silent
+re-plan.
+
+What the approval grant changes: unlike the link role, this one is held on a **resource group**. The session
+identity can read every Foundry account in an environment group and approve **any** pending private endpoint
+connection to one, including accounts created later. That is deliberate, so a new or temporary Foundry resource
+needs no administrator step. It cannot change, delete or deploy anything, list keys or call a model.
+
+The three zones are created by the foundation. Until they exist their grants are marked `defer`, as described
+above; plan again afterwards. On the lab installation as it is now the plan should show:
+
+- zones present: five creates (the role, its assignment, three zone grants), plus one per developer;
+- zones absent: two creates and three defers, plus one create per developer.
+
+`azure.developer_object_ids` is an optional list of Entra user object IDs in the manifest. Each gets one
+assignment of the built-in `Foundry User` role on every environment resource group; bootstrap grants a developer
+nothing else. Key sign-in is to be off on the Foundry resource, so a person needs this role to call a model;
+subscription Owner alone does not include it. Leaving the key out plans no developer grant. IDs are reduced to
+canonical form before use, so one user written two ways is refused as a duplicate. The tool does not check
+that an ID is a user and not a group or an application; a wrong kind fails at execution. Changing the manifest
+changes its digest, so plan again after editing it.
+
+`Foundry User` is Microsoft's role, not this tool's, and it is wider than calling a model. Read from Azure on
+27 December 2026, it holds every Cognitive Services data action except fine-tuned model deployment and agent
+user impersonation, read on Cognitive Services resources, **list keys** on an account, **list secrets** on
+project connections, and write on resource group deployments (which grants nothing on the resources a
+deployment would create). Listing keys matters only if key sign-in is left enabled on the resource. Microsoft
+can change a built-in role's contents; this tool pins only its ID.
+
+The receipt gains, per environment, `foundry.account_name` and `foundry.account_id` (a reserved name ending in
+the ownership hash; bootstrap does not create the resource) and `foundry.developer_assignment_ids`. Under
+`session_grants` it gains the role, the three zone targets and the new assignment IDs. Consumers read receipt
+fields by name, so the earlier fields are unchanged; a consumer that needs the new ones needs the new receipt.
+
+Not verified live: that a managed identity holding this approval action gets a Foundry connection approved at
+creation (it worked for Key Vault and Storage here), and whether reading connections needs an action beyond the
+two read actions listed.
 
 ## ARC secret handoff and revocation
 
