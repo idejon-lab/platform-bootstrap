@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # BLAST RADIUS: subscription
 # Scope: Explicit subscription, the bootstrap, management and environment resource groups, owned storage/vault/UAMIs
-# and scoped RBAC only; it also writes three custom role definitions (the peering role and the two
-# session-endpoint roles). No tenant writes.
+# and scoped RBAC only; it also writes four custom role definitions (the peering role, the two
+# session-endpoint roles and the session Foundry role). No tenant writes.
 # TICKET: A real administrator change reference is mandatory in each saved request and execution.
 """Reviewable Azure administrator bootstrap. Default mode performs GETs only.
 
@@ -35,6 +35,8 @@ ROLES = {
     "blob_reader": "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
     "identity_operator": "f1a07417-d97a-45cb-824c-7a7467783830",
     "secret_user": "4633458b-17de-408a-b874-0445c86b69e6",
+    # Built-in "Foundry User": data-plane use of a Foundry resource and its projects. Developers only.
+    "foundry_user": "53ca6127-db72-4b80-b1b0-d745d6d5456d",
 }
 VERSIONS = {"rg": "2022-09-01", "storage": "2023-05-01", "identity": "2023-01-31",
             "vault": "2023-07-01", "rbac": "2022-04-01", "network": "2023-05-01", "private_dns": "2020-06-01"}
@@ -51,7 +53,11 @@ PEER_ROLE_DESCRIPTION = ("Lets the holder name a virtual network as the remote s
 SESSION_ENVIRONMENT = "foundation-session"
 # Created by the foundation pipeline, like the management VNet. A grant on an absent one is deferred.
 SESSION_SUBNET = "snet-private-endpoints"
-SESSION_ZONES = {"vault_dns_zone": "privatelink.vaultcore.azure.net", "blob_dns_zone": "privatelink.blob.core.windows.net"}
+SESSION_ZONES = {"vault_dns_zone": "privatelink.vaultcore.azure.net", "blob_dns_zone": "privatelink.blob.core.windows.net",
+                 # One Foundry private endpoint needs all three.
+                 "cognitive_dns_zone": "privatelink.cognitiveservices.azure.com",
+                 "openai_dns_zone": "privatelink.openai.azure.com",
+                 "foundry_dns_zone": "privatelink.services.ai.azure.com"}
 SESSION_ROLES = {
     # Assigned on the management resource group.
     "endpoints": {
@@ -65,7 +71,7 @@ SESSION_ROLES = {
                     "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/delete",
                     "Microsoft.Network/networkInterfaces/read",
                     "Microsoft.Resources/subscriptions/resourceGroups/read"]},
-    # Assigned on single resources only: one subnet, two DNS zones, the vault and the environment state account.
+    # Assigned on single resources only: one subnet, the private DNS zones, the vault and the environment state account.
     "link": {
         "name": "idejon-lab-session-link",
         "description": ("Read and join one subnet or private DNS zone; read one vault or storage account and approve "
@@ -75,6 +81,15 @@ SESSION_ROLES = {
                     "Microsoft.KeyVault/vaults/read", "Microsoft.KeyVault/vaults/PrivateEndpointConnectionsApproval/action",
                     "Microsoft.Storage/storageAccounts/read",
                     "Microsoft.Storage/storageAccounts/PrivateEndpointConnectionsApproval/action"]},
+    # Assigned on each environment resource group, where the environment pipeline creates Foundry resources.
+    # A separate role, because an applied role definition is never changed.
+    "foundry": {
+        "name": "idejon-lab-session-foundry",
+        "description": ("Read Foundry (Cognitive Services) accounts and their private endpoint connections, and approve "
+                        "private endpoint connections on them. Grants no keys, no data access, no write and no delete."),
+        "actions": ["Microsoft.CognitiveServices/accounts/read",
+                    "Microsoft.CognitiveServices/accounts/privateEndpointConnections/read",
+                    "Microsoft.CognitiveServices/accounts/privateEndpointConnectionsApproval/action"]},
 }
 
 
@@ -122,6 +137,17 @@ def valid_ticket(ticket):
     return ticket.strip()
 
 
+def developer_ids(az):
+    """The optional developer object IDs in canonical form, so one user written two ways is one user."""
+    developers = az.get("developer_object_ids", [])
+    if not isinstance(developers, list):
+        raise Refused("developer_object_ids must be a list of distinct object IDs")
+    parsed = [required_guid(oid, "developer_object_ids") for oid in developers]
+    if len(set(parsed)) != len(parsed):
+        raise Refused("developer_object_ids must be a list of distinct object IDs")
+    return parsed
+
+
 def validate_manifest(config):
     if config.get("schema_version") != 1 or config.get("project") != "idejon-lab":
         raise Refused("Expected the reviewed idejon-lab schema v1 manifest")
@@ -130,6 +156,8 @@ def validate_manifest(config):
     required_guid(az.get("subscription_id"), "subscription_id")
     for oid in az.get("administrator_object_ids", []):
         required_guid(oid, "administrator_object_ids")
+    # Optional. Each listed user may call Foundry resources in every environment resource group.
+    developer_ids(az)
     if not az.get("administrator_object_ids"):
         raise Refused("Explicit administrator object IDs are required for ownership and proof writing")
     if az.get("region") != "northcentralus":
@@ -409,10 +437,17 @@ def desired(config):
         # One-time plan claims use the existing locked ledger, which needs a policy read.
         grant_env(storage, "reader")
         grant_env(container_scope("consumption"), "blob_contributor")
+        # Foundry. Bootstrap only reserves the name and grants developers data access on the group; the
+        # environment pipeline creates the resource. Key sign-in is off there, so a developer needs this role.
+        foundry_name = f"aif-{project}-{env}-{suffix}"
+        developer_grants = [role("developer-" + oid, env_rg, "foundry_user", oid) for oid in developer_ids(az)]
         environments[env] = {"resource_group": {"name": env_rg_name, "id": env_rg},
             "identity": {"id": identity, "client_id": {"$ref": identity + "#properties.clientId"}, "principal_id": principal},
             "state": {"storage_account_name": env_storage_name, "storage_account_id": env_storage,
-                      "state_container": names["state"], "plans_container": names["plans"]}}
+                      "state_container": names["state"], "plans_container": names["plans"]},
+            "foundry": {"account_name": foundry_name,
+                        "account_id": env_rg + "/providers/Microsoft.CognitiveServices/accounts/" + foundry_name,
+                        "developer_assignment_ids": developer_grants}}
     # Peering needs local write plus peer/action on the remote VNet. One custom role holds only that
     # action; it is assignable in the management RG and each environment RG, and the role definition
     # is added after those groups so the assignments below follow it.
@@ -446,15 +481,18 @@ def desired(config):
         "issuer": "https://token.actions.githubusercontent.com", "subject": foundation + ":environment:" + SESSION_ENVIRONMENT,
         "audiences": ["api://AzureADTokenExchange"]}})
     session_roles = {}
+    # The link role is also assigned on the vault and the state account, which are in the bootstrap group.
+    # The Foundry role is assignable in the environment groups only.
+    session_scopes = {"endpoints": [mgmt], "link": [mgmt, rg],
+                      "foundry": [record["resource_group"]["id"] for record in environments.values()]}
     for key, spec in SESSION_ROLES.items():
         guid = str(uuid.uuid5(uuid.NAMESPACE_URL, project + ":role:" + spec["name"]))
         # As with the peering role: written at the first assignable scope, referenced by the subscription-form ID.
-        operation = mgmt + "/providers/Microsoft.Authorization/roleDefinitions/" + guid
+        operation = session_scopes[key][0] + "/providers/Microsoft.Authorization/roleDefinitions/" + guid
         add(operation, "rbac", {"properties": {"roleName": spec["name"], "description": spec["description"],
             "type": "CustomRole", "permissions": [{"actions": list(spec["actions"]), "notActions": [],
                                                    "dataActions": [], "notDataActions": []}],
-            # The link role is also assigned on the vault and the state account, which are in the bootstrap group.
-            "assignableScopes": [mgmt] if key == "endpoints" else [mgmt, rg]}})
+            "assignableScopes": session_scopes[key]}})
         session_roles[key] = {"name": spec["name"], "operation_id": operation,
                               "id": sub + "/providers/Microsoft.Authorization/roleDefinitions/" + guid}
 
@@ -469,7 +507,10 @@ def desired(config):
            for key, name in SESSION_ZONES.items()}}
     session_assignments = {"management_resource_group": grant_session("endpoints", mgmt),
         **{key: grant_session("link", target["id"]) for key, target in foundation_targets.items()},
-        "vault": grant_session("link", vault), "environment_state_account": grant_session("link", env_storage)}
+        "vault": grant_session("link", vault), "environment_state_account": grant_session("link", env_storage),
+        # On the whole environment group, so a Foundry resource created there later needs no new grant.
+        **{env + "_foundry_accounts": grant_session("foundry", record["resource_group"]["id"])
+           for env, record in environments.items()}}
     add(env_storage + "/managementPolicies/default", "storage", {"properties": {"policy": {"rules": [{
         "enabled": True, "name": "expire-private-plans", "type": "Lifecycle", "definition": {
             "filters": {"blobTypes": ["blockBlob"], "prefixMatch": [f"{env}-plans/" for env in ENVIRONMENTS]},

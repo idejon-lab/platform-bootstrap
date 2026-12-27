@@ -328,12 +328,17 @@ class BootstrapTests(unittest.TestCase):
                 "Microsoft.KeyVault/vaults/read", "Microsoft.KeyVault/vaults/PrivateEndpointConnectionsApproval/action",
                 "Microsoft.Storage/storageAccounts/read",
                 "Microsoft.Storage/storageAccounts/PrivateEndpointConnectionsApproval/action"]),
+            "foundry": ("idejon-lab-session-foundry", [receipt["environments"]["dev01"]["resource_group"]["id"]], [
+                "Microsoft.CognitiveServices/accounts/read",
+                "Microsoft.CognitiveServices/accounts/privateEndpointConnections/read",
+                "Microsoft.CognitiveServices/accounts/privateEndpointConnectionsApproval/action"]),
         }
         self.assertEqual(set(expected), set(grants["role_definitions"]))
         for key, (name, scopes, actions) in expected.items():
             role = grants["role_definitions"][key]
             self.assertEqual(name, role["name"])
-            self.assertTrue(role["operation_id"].startswith(mgmt + "/providers/Microsoft.Authorization/roleDefinitions/"))
+            # Written at its first assignable scope.
+            self.assertTrue(role["operation_id"].startswith(scopes[0] + "/providers/Microsoft.Authorization/roleDefinitions/"))
             self.assertEqual("/subscriptions/" + self.cfg["azure"]["subscription_id"]
                              + "/providers/Microsoft.Authorization/roleDefinitions/" + role["operation_id"].rsplit("/", 1)[1], role["id"])
             props = by_id[role["operation_id"]]["body"]["properties"]
@@ -342,17 +347,45 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual([{"actions": actions, "notActions": [], "dataActions": [], "notDataActions": []}], props["permissions"])
             self.assertEqual(scopes, props["assignableScopes"])
             self.assertFalse([action for action in actions if "*" in action])
-        self.assertEqual(3, len({grants["role_definitions"]["endpoints"]["id"], grants["role_definitions"]["link"]["id"],
-                                 receipt["peering_grants"]["role_definition"]["id"]}))
+        self.assertEqual(4, len({grants["role_definitions"]["endpoints"]["id"], grants["role_definitions"]["link"]["id"],
+                                 grants["role_definitions"]["foundry"]["id"], receipt["peering_grants"]["role_definition"]["id"]}))
 
-    def test_approval_action_exists_only_in_the_link_role(self):
+    def test_roles_applied_before_the_foundry_change_are_unchanged(self):
+        # An applied role definition is never modified (drift is refused), so these bodies must stay byte-identical.
         resources, receipt = b.desired(config())
-        link = receipt["session_grants"]["role_definitions"]["link"]["operation_id"]
+        roles = receipt["session_grants"]["role_definitions"]
+        digests = {key: b.digest(next(r for r in resources if r["id"] == roles[key]["operation_id"])["body"])
+                   for key in ("endpoints", "link")}
+        self.assertEqual({"endpoints": "bd9a046b384ae5fe42411cd7244dce5e8228782cbc068a03cdfaaa30456b4ad8", "link": "13f87ed6c047f0fb35a1507ecd90a12edfa48ea7c605c168f9ccb8e85db8beea"}, digests)
+
+    def test_everything_planned_before_the_foundry_change_is_unchanged(self):
+        # Digest of all 74 resources (IDs, bodies, order) planned by the source before this change, taken from
+        # that source. Whatever is already applied must come out identical, or the next plan refuses it as drift.
+        resources, receipt = b.desired(config())
+        grants = receipt["session_grants"]
+        added = {grants["role_definitions"]["foundry"]["operation_id"], grants["assignment_ids"]["dev01_foundry_accounts"],
+                 *(grants["assignment_ids"][key] for key in ("cognitive_dns_zone", "openai_dns_zone", "foundry_dns_zone"))}
+        self.assertEqual(5, len(added))
+        kept = [r for r in resources if r["id"] not in added]
+        self.assertEqual(74, len(kept))
+        self.assertEqual("11e46021ac9de71a44d5c2245c45592394b6c36e764b271ea07d85e87532d19a", b.digest(kept))
+
+    def test_approval_actions_exist_only_in_the_link_and_foundry_roles(self):
+        resources, receipt = b.desired(config())
+        roles = receipt["session_grants"]["role_definitions"]
         holders = [r["id"] for r in resources if "approval/action" in b.canonical(r["body"]).lower()]
-        self.assertEqual([link], holders)
+        self.assertEqual([roles["link"]["operation_id"], roles["foundry"]["operation_id"]], holders)
         endpoints = b.SESSION_ROLES["endpoints"]["actions"]
         self.assertFalse([a for a in endpoints if "join" in a.lower() or "approval" in a.lower()])
-        # Neither session role reaches secrets, keys, blobs, role assignments or machines.
+        # Each role approves only on its own kind of target.
+        self.assertFalse([a for a in b.SESSION_ROLES["link"]["actions"] if "cognitiveservices" in a.lower()])
+        foundry = b.SESSION_ROLES["foundry"]["actions"]
+        self.assertTrue(all(a.startswith("Microsoft.CognitiveServices/accounts/") for a in foundry))
+        # The Foundry role is held on a whole resource group, so it must not write, delete, deploy or list keys.
+        self.assertFalse([a for a in foundry if any(word in a.lower() for word in (
+            "write", "delete", "listkeys", "regeneratekey", "deployments", "projects", "join"))])
+        self.assertEqual(1, len([a for a in foundry if a.endswith("/action")]))
+        # No session role reaches secrets, keys, blobs, role assignments or machines.
         for spec in b.SESSION_ROLES.values():
             self.assertFalse([a for a in spec["actions"] if any(word in a.lower() for word in (
                 "secrets", "listkeys", "blobservices", "authorization", "virtualmachines"))])
@@ -366,7 +399,7 @@ class BootstrapTests(unittest.TestCase):
             "/resourceGroups/rg-idejon-lab-bootstrap/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-idejon-lab-session"))
         mine = [r for r in resources if "/roleAssignments/" in r["id"] and r["body"]["properties"]["principalId"] == principal]
         self.assertEqual(sorted(grants["assignment_ids"].values()), sorted(r["id"] for r in mine))
-        self.assertEqual(6, len(mine))
+        self.assertEqual(10, len(mine))
 
         def scope(item):
             return item.split("/providers/Microsoft.Authorization/")[0]
@@ -377,8 +410,12 @@ class BootstrapTests(unittest.TestCase):
                 "private_endpoints_subnet": ("link", self.session_targets["private_endpoints_subnet"]),
                 "vault_dns_zone": ("link", self.session_targets["vault_dns_zone"]),
                 "blob_dns_zone": ("link", self.session_targets["blob_dns_zone"]),
+                "cognitive_dns_zone": ("link", self.session_targets["cognitive_dns_zone"]),
+                "openai_dns_zone": ("link", self.session_targets["openai_dns_zone"]),
+                "foundry_dns_zone": ("link", self.session_targets["foundry_dns_zone"]),
                 "vault": ("link", receipt["vault"]["id"]),
-                "environment_state_account": ("link", receipt["environments"]["dev01"]["state"]["storage_account_id"])}
+                "environment_state_account": ("link", receipt["environments"]["dev01"]["state"]["storage_account_id"]),
+                "dev01_foundry_accounts": ("foundry", receipt["environments"]["dev01"]["resource_group"]["id"])}
         self.assertEqual(set(want), set(grants["assignment_ids"]))
         for key, (role, expected_scope) in want.items():
             assignment = by_id[grants["assignment_ids"][key]]
@@ -389,6 +426,10 @@ class BootstrapTests(unittest.TestCase):
         groups = {mgmt, receipt["resource_groups"]["bootstrap"]["id"], receipt["environments"]["dev01"]["resource_group"]["id"]}
         link = grants["role_definitions"]["link"]["id"]
         self.assertFalse([r["id"] for r in mine if r["body"]["properties"]["roleDefinitionId"] == link and scope(r["id"]) in groups])
+        # The Foundry role is assigned on the environment group only: never on management or bootstrap.
+        foundry = grants["role_definitions"]["foundry"]["id"]
+        self.assertEqual([receipt["environments"]["dev01"]["resource_group"]["id"]],
+                         [scope(r["id"]) for r in mine if r["body"]["properties"]["roleDefinitionId"] == foundry])
         foundation_state = (receipt["resource_groups"]["bootstrap"]["id"] + "/providers/Microsoft.Storage/storageAccounts/"
                             + receipt["backend"]["storage_account_name"])
         self.assertNotEqual(foundation_state, receipt["environments"]["dev01"]["state"]["storage_account_id"])
@@ -397,6 +438,11 @@ class BootstrapTests(unittest.TestCase):
             "/virtualNetworks/vnet-idejon-lab-management/subnets/snet-private-endpoints"))
         self.assertTrue(self.session_targets["vault_dns_zone"].endswith("/privateDnsZones/privatelink.vaultcore.azure.net"))
         self.assertTrue(self.session_targets["blob_dns_zone"].endswith("/privateDnsZones/privatelink.blob.core.windows.net"))
+        for key, zone in (("cognitive_dns_zone", "privatelink.cognitiveservices.azure.com"),
+                          ("openai_dns_zone", "privatelink.openai.azure.com"),
+                          ("foundry_dns_zone", "privatelink.services.ai.azure.com")):
+            self.assertEqual(receipt["resource_groups"]["management"]["id"] + "/providers/Microsoft.Network/privateDnsZones/" + zone,
+                             self.session_targets[key])
 
     def test_session_identity_trusts_one_environment_and_leaves_existing_receipt_fields(self):
         resources, receipt = b.desired(config())
@@ -414,11 +460,30 @@ class BootstrapTests(unittest.TestCase):
     def test_saved_receipt_from_before_the_session_change_still_passes_the_revoke_check(self):
         receipt = self.apply_mock()
         old = {key: value for key, value in receipt.items() if key != "session_grants"}
+        # Receipts saved before the Foundry change have no `foundry` record under an environment either.
+        old["environments"] = {env: {key: value for key, value in record.items() if key != "foundry"}
+                               for env, record in old["environments"].items()}
+        self.assertNotIn("foundry", old["environments"]["dev01"])
         # The new source is merged but not yet applied: the session identity does not exist.
         del self.azure.objects[receipt["session_grants"]["identity"]["id"]]
         revoke.check_receipt(self.azure, self.cfg, old)
         request = grant.make_request(self.azure, self.cfg, old, "LAB-GRANT", "a" * 32, True)
         self.assertEqual("create", request["action"])
+
+    def test_environment_group_is_written_before_everything_scoped_to_it(self):
+        # First install: the Foundry role definition and the grants on the environment group need the group to exist.
+        self.cfg["azure"]["developer_object_ids"] = ["44444444-4444-4444-8444-444444444444"]
+        request = self.plan()
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        writes = [call[1] for call in self.azure.calls if call[0] == "PUT"]
+        group = request["receipt_template"]["environments"]["dev01"]["resource_group"]["id"]
+        scoped = [item for item in writes if item.startswith(group + "/providers/Microsoft.Authorization/")]
+        grants = request["receipt_template"]["session_grants"]
+        developer = request["receipt_template"]["environments"]["dev01"]["foundry"]["developer_assignment_ids"]
+        for item in [grants["role_definitions"]["foundry"]["operation_id"], grants["assignment_ids"]["dev01_foundry_accounts"]] + developer:
+            self.assertIn(item, scoped)
+        for item in scoped:
+            self.assertLess(writes.index(group), writes.index(item))
 
     def test_session_writes_follow_identity_and_role_definitions(self):
         request = self.plan()
@@ -445,7 +510,8 @@ class BootstrapTests(unittest.TestCase):
         del self.azure.objects[self.session_targets["blob_dns_zone"]]
         request = self.plan()
         grants = self.session(request)
-        self.assertEqual({"private_endpoints_subnet": True, "vault_dns_zone": True, "blob_dns_zone": False},
+        self.assertEqual({"private_endpoints_subnet": True, "vault_dns_zone": True, "blob_dns_zone": False,
+                          "cognitive_dns_zone": True, "openai_dns_zone": True, "foundry_dns_zone": True},
                          request["session_targets_present"])
         deferred = [op["id"] for op in request["operations"] if op["action"] == "defer"]
         self.assertEqual([grants["assignment_ids"]["blob_dns_zone"]], deferred)
@@ -544,7 +610,8 @@ class BootstrapTests(unittest.TestCase):
     def test_absent_vnet_with_zones_present_executes_and_grants_only_the_zones(self):
         del self.azure.objects[self.management_vnet]
         request = self.plan()
-        self.assertEqual({"private_endpoints_subnet": False, "vault_dns_zone": True, "blob_dns_zone": True},
+        self.assertEqual({"private_endpoints_subnet": False, "vault_dns_zone": True, "blob_dns_zone": True,
+                          "cognitive_dns_zone": True, "openai_dns_zone": True, "foundry_dns_zone": True},
                          request["session_targets_present"])
         b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
         grants = self.session(request)["assignment_ids"]
@@ -562,14 +629,114 @@ class BootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex(b.Refused, "drift"):
             self.plan()
 
-    def test_existing_installation_plans_exactly_the_ten_session_creates(self):
+    FOUNDRY_ZONES = ("cognitive_dns_zone", "openai_dns_zone", "foundry_dns_zone")
+
+    def foundry_objects(self, request):
+        """What the Foundry change adds for the session identity: one role, its assignment and three zone grants."""
+        grants = self.session(request)
+        return ([grants["role_definitions"]["foundry"]["operation_id"], grants["assignment_ids"]["dev01_foundry_accounts"]]
+                + [grants["assignment_ids"][key] for key in self.FOUNDRY_ZONES])
+
+    def test_installation_with_session_grants_applied_plans_exactly_the_five_foundry_creates(self):
+        # The lab today: everything up to the session change is applied. The foundation has added the three zones.
+        request = self.plan()
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        new = self.foundry_objects(request)
+        self.assertEqual(5, len(set(new)))
+        for item in new:
+            del self.azure.objects[item]
+        self.azure.calls.clear()
+        again = self.plan()
+        self.assertEqual(sorted(new), sorted(op["id"] for op in again["operations"] if op["action"] == "create"))
+        self.assertTrue(all(op["action"] in ("create", "skip") for op in again["operations"]))
+        b.execute_request(again, self.cfg, self.azure, b.digest(again), "LAB-TEST-1", True)
+        self.assertEqual(sorted(new), sorted(call[1] for call in self.azure.calls if call[0] == "PUT"))
+        role, assignment = new[0], new[1]
+        writes = [call[1] for call in self.azure.calls if call[0] == "PUT"]
+        self.assertLess(writes.index(role), writes.index(assignment))  # definition before its assignment
+
+    def test_foundry_zones_not_created_yet_defer_only_their_three_grants(self):
+        # Bootstrap run before the foundation adds the zones: the role and the group grant are written now.
+        request = self.plan()
+        b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
+        new = self.foundry_objects(request)
+        for item in new:
+            del self.azure.objects[item]
+        for key in self.FOUNDRY_ZONES:
+            del self.azure.objects[self.session_targets[key]]
+        again = self.plan()
+        self.assertEqual(sorted(new[:2]), sorted(op["id"] for op in again["operations"] if op["action"] == "create"))
+        self.assertEqual(sorted(new[2:]), sorted(op["id"] for op in again["operations"] if op["action"] == "defer"))
+        receipt = b.execute_request(again, self.cfg, self.azure, b.digest(again), "LAB-TEST-1", True)
+        for key in self.FOUNDRY_ZONES:
+            self.assertTrue(receipt["session_grants"]["foundation_targets"][key]["grant_deferred"])
+            self.assertNotIn(receipt["session_grants"]["assignment_ids"][key], self.azure.objects)
+        # The grants that existing session runs depend on are untouched and not deferred.
+        for key in ("private_endpoints_subnet", "vault_dns_zone", "blob_dns_zone"):
+            self.assertFalse(receipt["session_grants"]["foundation_targets"][key]["grant_deferred"])
+
+    def test_foundry_name_is_reserved_but_nothing_foundry_is_created(self):
+        resources, receipt = b.desired(config())
+        env = receipt["environments"]["dev01"]
+        self.assertRegex(env["foundry"]["account_name"], r"\Aaif-idejon-lab-dev01-[0-9a-f]{8}\Z")
+        self.assertEqual(env["resource_group"]["id"] + "/providers/Microsoft.CognitiveServices/accounts/"
+                         + env["foundry"]["account_name"], env["foundry"]["account_id"])
+        self.assertFalse([r["id"] for r in resources if "/providers/Microsoft.CognitiveServices/" in r["id"]])
+        self.assertEqual([], env["foundry"]["developer_assignment_ids"])
+        self.assertFalse([r["id"] for r in resources
+                          if r["body"].get("properties", {}).get("roleDefinitionId", "").endswith(b.ROLES["foundry_user"])])
+
+    def test_developer_gets_foundry_user_on_the_environment_group_and_nothing_else(self):
+        cfg = config()
+        developer = "44444444-4444-4444-8444-4444444444AB"
+        cfg["azure"]["developer_object_ids"] = [developer]
+        resources, receipt = b.desired(cfg)
+        env = receipt["environments"]["dev01"]
+        mine = [r for r in resources if "/roleAssignments/" in r["id"]
+                and r["body"]["properties"]["principalId"] == developer.lower()]
+        self.assertEqual(env["foundry"]["developer_assignment_ids"], [r["id"] for r in mine])
+        self.assertEqual(1, len(mine))
+        props = mine[0]["body"]["properties"]
+        self.assertEqual("User", props["principalType"])
+        self.assertEqual("/subscriptions/" + cfg["azure"]["subscription_id"]
+                         + "/providers/Microsoft.Authorization/roleDefinitions/53ca6127-db72-4b80-b1b0-d745d6d5456d",
+                         props["roleDefinitionId"])
+        self.assertEqual(env["resource_group"]["id"], mine[0]["id"].split("/providers/Microsoft.Authorization/")[0])
+        # Adding a developer changes nothing else in the plan.
+        without = {r["id"] for r in b.desired(config())[0]}
+        self.assertEqual({mine[0]["id"]}, {r["id"] for r in resources} - without)
+
+    def test_developer_id_written_another_way_is_the_same_grant(self):
+        plain = "44444444-4444-4444-8444-4444444444ab"
+        ids = []
+        for form in (plain, plain.upper(), "{" + plain + "}", plain.replace("-", ""), "urn:uuid:" + plain):
+            cfg = config()
+            cfg["azure"]["developer_object_ids"] = [form]
+            resources, receipt = b.desired(cfg)
+            (assignment,) = receipt["environments"]["dev01"]["foundry"]["developer_assignment_ids"]
+            body = next(r for r in resources if r["id"] == assignment)["body"]
+            self.assertEqual(plain, body["properties"]["principalId"])
+            ids.append(assignment)
+        self.assertEqual(1, len(set(ids)))
+
+    def test_malformed_developer_ids_are_refused(self):
+        good = "44444444-4444-4444-8444-444444444444"
+        for value in (["not-a-guid"], "44444444-4444-4444-8444-444444444444", [good, good.upper()],
+                      [good, good.replace("-", "")], [good, "{" + good + "}"],
+                      ["00000000-0000-0000-0000-000000000000"], [None], {good: True}, (good,)):
+            cfg = config()
+            cfg["azure"]["developer_object_ids"] = value
+            with self.subTest(value=value), self.assertRaises(b.Refused):
+                b.desired(cfg)
+
+    def test_existing_installation_plans_exactly_the_fifteen_session_creates(self):
         # Everything before the session change is already applied; the session objects are not.
         request = self.plan()
         b.execute_request(request, self.cfg, self.azure, b.digest(request), "LAB-TEST-1", True)
         grants = self.session(request)
         new = ([grants["identity"]["id"], grants["identity"]["id"] + "/federatedIdentityCredentials/github"]
                + [role["operation_id"] for role in grants["role_definitions"].values()] + list(grants["assignment_ids"].values()))
-        self.assertEqual(10, len(set(new)))
+        self.assertEqual(15, len(set(new)))
         for item in new:
             del self.azure.objects[item]
         again = self.plan()
