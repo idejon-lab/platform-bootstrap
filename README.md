@@ -40,7 +40,7 @@ Changing any source byte, input, target, role, ticket or proposed operation inva
 | `foundation_apply` UAMI | Contributor on management RG and the peering role on each environment RG (below), backend/plan access, read approvals/write claims, Managed Identity Operator on enrollment UAMI only |
 | `approval_writer` UAMI | Read plans/storage policy metadata, write approval receipts; no infrastructure Contributor |
 | `private_executor` UAMI | Read plan/approval/proof content and storage policy metadata; write consumption claims; **no environment deployment rights yet** |
-| Session UAMI (`id-idejon-lab-session`) | Two custom roles (below): private endpoints in the management RG; join on one subnet and two private DNS zones; connection approval on the vault and the environment state account. No data access, no Contributor. Merged source adds a third role and three more zones for Foundry (below); those are not applied |
+| Session UAMI (`id-idejon-lab-session`) | Two custom roles (below): private endpoints in the management RG; join on one subnet and two private DNS zones; connection approval on the vault and the environment state account. No data access, no Contributor. A third role and three more zones for Foundry (below), applied on 30 December 2026 |
 | Enrollment UAMI | Initially nonsecret artifact Reader only; separately reviewed post-seed fixed ARC secret grant, then mandatory removal before runners |
 | ARC vault | RBAC model, purge protection, soft delete, public network disabled from creation, default deny/no bypass, empty IP rules |
 
@@ -129,9 +129,12 @@ group needs an action beyond those listed. A refused create names the missing ac
 
 ## Foundry grants
 
-**Merged source only: not applied to the lab installation, and nothing here has run against Azure.**
+**Applied to the lab installation on 30 December 2026.** The plan showed six creates (the role, its
+assignment, three zone grants and one developer grant), 74 skips and no defers. Read from Azure afterwards:
+the role with its three actions, its assignment to the session identity on the environment resource group,
+the link role on each of the three zones, and `Foundry User` for the one listed developer on that group.
 
-The environment pipeline is to create a Foundry resource (`Microsoft.CognitiveServices/accounts`, kind
+The environment pipeline creates a Foundry resource (`Microsoft.CognitiveServices/accounts`, kind
 `AIServices`) in each environment resource group, with public network access and key sign-in disabled. The
 session identity creates its private endpoint per working session, as for the vault and the state account.
 Bootstrap adds four things and creates no Foundry resource:
@@ -157,14 +160,14 @@ connection to one, including accounts created later. That is deliberate, so a ne
 needs no administrator step. It cannot change, delete or deploy anything, list keys or call a model.
 
 The three zones are created by the foundation. Until they exist their grants are marked `defer`, as described
-above; plan again afterwards. On the lab installation as it is now the plan should show:
+above; plan again afterwards. On an installation that has everything else the plan shows:
 
 - zones present: five creates (the role, its assignment, three zone grants), plus one per developer;
 - zones absent: two creates and three defers, plus one create per developer.
 
 `azure.developer_object_ids` is an optional list of Entra user object IDs in the manifest. Each gets one
 assignment of the built-in `Foundry User` role on every environment resource group; bootstrap grants a developer
-nothing else. Key sign-in is to be off on the Foundry resource, so a person needs this role to call a model;
+nothing else. Key sign-in is off on the Foundry resource, so a person needs this role to call a model;
 subscription Owner alone does not include it. Leaving the key out plans no developer grant. IDs are reduced to
 canonical form before use, so one user written two ways is refused as a duplicate. The tool does not check
 that an ID is a user and not a group or an application; a wrong kind fails at execution. Changing the manifest
@@ -182,9 +185,13 @@ the ownership hash; bootstrap does not create the resource) and `foundry.develop
 `session_grants` it gains the role, the three zone targets and the new assignment IDs. Consumers read receipt
 fields by name, so the earlier fields are unchanged; a consumer that needs the new ones needs the new receipt.
 
-Not verified live: that a managed identity holding this approval action gets a Foundry connection approved at
-creation (it worked for Key Vault and Storage here), and whether reading connections needs an action beyond the
-two read actions listed.
+Verified live on 30 December 2026, after the environment pipeline created the `dev01` Foundry resource: the
+session identity created the resource's private endpoint and the connection was approved at creation; its
+`status`, `up` and `down` runs read the account and its connections with the two read actions listed; and the
+listed developer called a model deployment through that endpoint with an Entra token and no key. The
+administrator account, which holds no data role, was refused for lacking the data action.
+
+Not verified live: the grants with a second environment, and a developer grant to anything but a user.
 
 ## ARC secret handoff and revocation
 
